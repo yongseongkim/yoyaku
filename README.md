@@ -12,7 +12,7 @@ Yoyaku는 일본 가게에 예약할 때 점원의 말을 한국어 자막으로
 | 점원(A)의 말을 듣는 동안 뜻을 읽기 | 질문뿐 아니라 “잠시 기다려 주세요” 같은 안내와 짧은 맞장구도 한국어로 보여 줍니다. 말이 이어지면서 인식 결과가 달라지면 자막도 고칩니다. |
 | 사용자(B)가 원하는 때 한국어로 답하기 | 무엇을 말하고 언제 끼어들지는 내가 정합니다. 앱은 뜻이 분명해진 구간부터 일본어로 읽어 주며, 재생 중인 음성은 직접 멈출 수 있습니다. |
 | 예약 내용 확인하기 | 원문과 번역을 나란히 보고 날짜·인원·이름이 맞는지, 거절이나 정정이 빠지지 않았는지, 예약을 요청한 것인지 이미 확정한 것인지 확인합니다. |
-| 실제 통화 전에 연습하기 | 대본 15개로 문장 연습을 하거나, 미리 상황을 설정한 로컬 LLM 모의 매장 직원과 전화 통역을 주고받으며 시험할 수 있습니다. 통화 중 신호나 무응답 같은 절차는 별도의 Twilio 모의 환경에서 확인합니다. |
+| 실제 통화 전에 연습하기 | 대본 15개로 문장 연습을 하거나, 미리 상황을 설정한 로컬 LLM 모의 매장 직원과 8 kHz 전화 음성으로 대화하며 시험할 수 있습니다. |
 
 ## 실행 환경과 시작 방법
 
@@ -60,9 +60,6 @@ Yoyaku는 일본 가게에 예약할 때 점원의 말을 한국어 자막으로
                                                              +-- /api/speak -> macOS say (Kyoko)
                                                                                  |
 브라우저 스피커 <---------------------------- 일본어 WAV ------------------------+
-
-독립 실행   ./yoyaku phone-demo
-  브라우저 :3000 <--> Go 모의 전화 앱 <--> Twilio 모의 제공자 :3001
 ```
 
 브라우저는 각 언어의 녹음을 16 kHz 모노 PCM16 WAV로 보냅니다.
@@ -225,7 +222,6 @@ make test-decision                    # 모델 없이 타이밍·상태 전이 �
     speech/               WAV·언어·무음·동시 요청 검증
     nativewhisper/        Cgo ABI와 whisper.cpp 연결
     pcm/                  16 kHz WAV 디코딩·8 kHz PCMU 코덱·전화 음질 열화(대역통과·배경 소음)
-    phone/                독립 Twilio 모의 제공자·입력형 예약 앱
     phonebridge/          단일 노드 전화 모듈(STT·TTS·8 kHz PCMU·LocalPhone)·모의 매장·모듈 파일 로그/WAV 녹음·/phone HTTP/SSE
     cli/                  serve / scenarios / decision / replay-audio / benchmark 등
     research/             벤치마크 문서 링크와 로컬 실험 원본 점검
@@ -285,16 +281,15 @@ make vet
 
 ```sh
 ./yoyaku models list
-./yoyaku models setup 4b
-./yoyaku models switch 4b        # 연속 통역·전화 통역을 종료한 뒤
+./yoyaku models setup gemmae4b
+./yoyaku models switch gemmae4b  # 연속 통역·전화 통역을 종료한 뒤
 ./yoyaku models switch gemma26b
-./yoyaku phone-demo              # 독립 모의 제공자 + 입력형 예약 UI
 ```
 
-`./yoyaku models list`에서 원하는 모델의 ID를 찾고, 처음 쓰는 모델은 `./yoyaku models setup 프로필ID`로 먼저 설치하세요.
-연속 통역(`/live`)과 전화 통역(`/phone`, 로컬 LLM 모의 매장 포함)에는 번역 시점 판단과 번역을 모두 할 수 있는 범용 모델을 사용합니다.
-예를 들어 Gemma E4B는 `gemmae4b`, Qwen3.5 9B는 `qwen9b`, Cohere Tiny Aya Water는 `tinyayawater`로 선택합니다.
-Tencent HY-MT1.5의 `hymt18b`와 `hymt7b`, TranslateGemma의 `translate12b`는 문장 연습에서 쓸 수 있는 번역 전용 모델입니다. [모델별 비교 결과](benchmark/models.md)
+`./yoyaku models list`에서 설치·전환할 수 있는 전체 모델 ID를 확인하고, 처음 쓰는 모델은 `./yoyaku models setup 프로필ID`로 내려받으세요.
+연속 통역(`/live`)과 전화 통역(`/phone`, 로컬 LLM 모의 매장 포함)에는 번역 시점 판단과 번역을 함께 지원하는 범용 모델(`gemma26b`, `gemma12b`, `gemmae4b`, `qwen9b`, `tinyayawater` 등)을 사용합니다.
+설치된 모델은 문장 연습(`/`)과 전화 통역(`/phone`) 화면 상단에서도 바로 전환할 수 있습니다.
+Tencent HY-MT1.5(`hymt18b`, `hymt7b`)와 TranslateGemma(`translate12b`)는 문장 연습에서 쓸 수 있는 번역 전용 모델입니다. [모델별 비교 결과](benchmark/models.md)
 
 | 포트 | 역할 |
 | --- | --- |
@@ -302,19 +297,6 @@ Tencent HY-MT1.5의 `hymt18b`와 `hymt7b`, TranslateGemma의 `translate12b`는 �
 | 8091 | 네이티브 llama-server |
 | 8092 | Go 음성 서버 + whisper.cpp |
 | 8093 | Go 모델 관리자 |
-| 3000 | 독립 입력형 전화 모의 UI |
-| 3001 | Twilio 형태의 모의 REST·웹훅·Media Streams |
-
-```text
-  브라우저 <--> 모의 전화 앱 :3000 (Go)
-                    |
-                    | REST / 서명 웹훅 / TwiML / WebSocket
-                    v
-                모의 제공자 :3001 (Go)
-                    +-- 정상 예약, 통화 중, 무응답 등 통화 시나리오 8개
-                    +-- 8 kHz PCMU 음성 프레임 / mark / clear / stop
-                    +-- 점원 대본을 전달하는 별도 제어 경로
-```
 
 실제 전화(Twilio) 없이 로컬 LLM 모의 매장 직원과 음성으로 예약 대화를 시험하려면 `./yoyaku serve`를 실행한 뒤 [전화 통역 화면](http://127.0.0.1:3002/phone)을 여세요.
 기본 예약 가능, 19시 만석·20시 제안, 코스·취소 수수료·알레르기, 인원·날짜 되묻기 정정, 직접 입력 등 5가지 매장 상황을 골라 대화할 수 있습니다.
@@ -325,10 +307,6 @@ Tencent HY-MT1.5의 `hymt18b`와 `hymt7b`, TranslateGemma의 `translate12b`는 �
 하단의 수동 테스트 도구에서는 고정 점원 대사나 로컬 WAV 파일(일본어·한국어)을 8 kHz 회선이나 사용자 입력으로 직접 넣어 볼 수 있습니다.
 일본어 음성을 보내는 도중에 **일본어 송출 중단** 버튼을 누르면 `clear` 신호와 출력 세대 무효화가 동작하는지 확인할 수 있습니다.
 실제 가게 번호와 통화하려면 `internal/phonebridge`의 `PhoneSink`와 인바운드 수신 어댑터를 실제 Twilio Media Streams나 SIP/PBX 회선에 연결하는 작업이 추가로 필요합니다.
-
-별도 프로세스로 실행하는 `./yoyaku phone-demo`는 통역기와 독립적으로 Twilio REST·서명 웹훅·TwiML·Media Streams 프로토콜과 통화 시나리오 8개를 대본 기반으로 재현합니다.
-모의 제공자만 실행하려면 `./yoyaku mock`을 사용하세요.
-모의 계정 ID는 `AC00000000000000000000000000000000`, 토큰은 `local-mock-token`입니다.
 
 연속 통역을 시험할 때는 언어별 입력을 따로 연결하고 헤드폰을 사용하세요.
 짧은 말은 처음에 잘못 받아썼다가 더 듣고 고칠 수 있습니다.

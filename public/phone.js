@@ -22,6 +22,10 @@ let micCapture = null;
 let statsTimer = null;
 let services = {};
 let config = { real_phone_ready: false };
+let modelState = {};
+let models = [];
+let managedModels = false;
+let modelSwitching = false;
 let stopSeq = 0;
 let busy = false;
 
@@ -182,7 +186,7 @@ function pulseModule(id, dir) {
 function refreshControls() {
   const active = Boolean(call);
   const testOn = isTestMode();
-  const canStart = !active && !busy && Boolean(services.live) && (testOn || Boolean(config.real_phone_ready));
+  const canStart = !active && !busy && !modelSwitching && Boolean(services.live) && (testOn || Boolean(config.real_phone_ready));
   $('phone-start').disabled = !canStart;
   $('phone-end').disabled = !active || busy;
   $('phone-stop-output').disabled = !active;
@@ -192,7 +196,12 @@ function refreshControls() {
   $('phone-mic').disabled = active;
   $('use-mic').disabled = active;
   $('auto-greeting').disabled = active;
-  $('phone-check').disabled = active;
+  $('phone-check').disabled = active || modelSwitching;
+  $('phone-model').disabled = active || busy || modelSwitching || !managedModels;
+  const chosenModel = models.find(m => m.id === $('phone-model').value);
+  $('phone-switch-model').disabled = active || busy || modelSwitching || !managedModels
+    || !chosenModel || !chosenModel.installed || Boolean(chosenModel.translation_only)
+    || chosenModel.id === modelState.active;
   $('inject-phone-wav').disabled = !active;
   $('inject-user-wav').disabled = !active;
   for (const btn of $('shop-sample-buttons').querySelectorAll('button')) btn.disabled = !active;
@@ -211,6 +220,62 @@ async function listMics() {
   if ([...$('phone-mic').options].some(o => o.value === prev)) $('phone-mic').value = prev;
 }
 
+async function loadModels() {
+  try {
+    const res = await fetch('/api/models');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '모델 목록 조회 실패');
+    modelState = data;
+    models = Array.isArray(data.models) ? data.models : [];
+    managedModels = true;
+    const chosen = data.active ?? data.target ?? models.find(m => m.id === $('phone-model').value && m.installed && !m.translation_only)?.id ?? data.default;
+    $('phone-model').replaceChildren(...models.map(m => {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = `${m.name}${m.default ? ' · 기본' : ''}${m.translation_only ? ' · 번역 전용(전화 불가)' : ''}${m.installed ? '' : ' · 미설치'}`;
+      opt.disabled = (!m.installed || Boolean(m.translation_only)) && m.id !== data.active;
+      return opt;
+    }));
+    if (chosen) $('phone-model').value = chosen;
+    const activeName = models.find(m => m.id === data.active)?.name ?? data.active;
+    $('phone-model-status').textContent = data.state === 'ready'
+      ? `활성: ${activeName} · 미설치 모델은 ./yoyaku models setup ID로 추가`
+      : (data.state === 'loading' || data.state === 'stopping')
+        ? '모델을 전환하고 있어요…'
+        : (data.error ?? '모델을 선택해 적용하세요.');
+  } catch {
+    managedModels = false;
+    $('phone-model-status').textContent = '모델 전환을 쓰려면 ./yoyaku serve를 실행해 주세요.';
+  }
+  refreshControls();
+}
+
+async function switchModel() {
+  const profile = $('phone-model').value;
+  if (call || busy || modelSwitching || !managedModels || !profile || profile === modelState.active) return;
+  modelSwitching = true;
+  showError('');
+  $('phone-model-status').textContent = '기존 모델을 내리고 선택한 모델을 불러오고 있어요…';
+  refreshControls();
+  try {
+    const res = await fetch('/api/models/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '모델 전환에 실패했습니다.');
+    await checkHealth();
+    setStatus(`모델 전환 완료 (${modelState.active || profile})`);
+  } catch (err) {
+    showError(err.message);
+    await loadModels();
+  } finally {
+    modelSwitching = false;
+    refreshControls();
+  }
+}
+
 async function checkHealth() {
   try {
     const res = await fetch('/api/health');
@@ -221,6 +286,7 @@ async function checkHealth() {
   } catch {
     showError('로컬 통역 서버에 연결할 수 없습니다.');
   }
+  await loadModels();
   refreshControls();
 }
 
@@ -1181,6 +1247,8 @@ $('phone-start').addEventListener('click', startCall);
 $('phone-end').addEventListener('click', endCall);
 $('phone-stop-output').addEventListener('click', stopOutput);
 $('phone-check').addEventListener('click', checkHealth);
+$('phone-model').addEventListener('change', refreshControls);
+$('phone-switch-model').addEventListener('click', switchModel);
 $('mock-shop-enabled').addEventListener('change', refreshControls);
 $('shop-scenario').addEventListener('change', syncScenarioDescription);
 $('inject-phone-wav').addEventListener('change', () => uploadWav('phone', $('inject-phone-wav')));

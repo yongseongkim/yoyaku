@@ -16,7 +16,6 @@ import (
 	"yoyaku/internal/interpreter"
 	"yoyaku/internal/model"
 	"yoyaku/internal/nativewhisper"
-	"yoyaku/internal/phone"
 	"yoyaku/internal/phonebridge"
 	"yoyaku/internal/speech"
 	"yoyaku/internal/worker"
@@ -60,11 +59,9 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
   models switch ID               실행 중인 LLM을 지정한 모델로 바꿉니다.
   models serve [ID]              모델 관리자만 실행합니다.
 
-예약 연습과 모의 통화
+예약 연습과 판단 점검
   scenarios list|show CASE|json  예약 상황 목록이나 특정 대화를 봅니다. json은 전체 대화를 출력합니다.
   decision list|run CASE         판단 사례를 보거나, 가상 인식 결과를 실제 LLM에 보내 R/W 응답을 확인합니다.
-  phone-demo                     입력형 모의 전화 앱(:3000)과 Twilio 모의 서버(:3001)를 함께 실행합니다.
-  mock                           Twilio 모의 서버만 실행합니다.
 
 점검과 실험
   verify                         벤치마크 문서의 파일 링크를 확인하고, 로컬 원본이 있으면 함께 검증합니다.
@@ -156,10 +153,6 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 			return model.InstallModel(ctx, *root, "whisper-small", catalog.Speech, out)
 		}
 		return serve(ctx, *root, *addr, catalog, false, false, true, "", out)
-	case "mock":
-		return servePhone(ctx, *root, false, out)
-	case "phone-demo":
-		return servePhone(ctx, *root, true, out)
 	case "verify":
 		return verify(*root, out)
 	case "check":
@@ -178,44 +171,6 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return decisionCommand(ctx, *root, args[1:], out)
 	default:
 		return fmt.Errorf("Unknown command %s; run ./yoyaku help", args[0])
-	}
-}
-func servePhone(parent context.Context, root string, ui bool, out io.Writer) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	mock := phone.NewMock(ctx)
-	defer mock.Close()
-	listener, err := net.Listen("tcp", "127.0.0.1:3001")
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	server := &http.Server{Handler: mock, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-	defer server.Close()
-	results := make(chan error, 2)
-	go func() { results <- server.Serve(listener) }()
-	fmt.Fprintln(out, "Go Twilio mock: http://127.0.0.1:3001")
-	if ui {
-		browser, err := net.Listen("tcp", "127.0.0.1:3000")
-		if err != nil {
-			return err
-		}
-		defer browser.Close()
-		app := phone.NewApplication(ctx, root, "http://127.0.0.1:3000", "http://127.0.0.1:3001", mock)
-		defer app.Close()
-		web := &http.Server{Handler: app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-		defer web.Close()
-		go func() { results <- web.Serve(browser) }()
-		fmt.Fprintln(out, "Scripted phone demo: http://127.0.0.1:3000")
-	}
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-results:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
 	}
 }
 func serve(parent context.Context, root, addr string, catalog model.Catalog, web, llm, stt bool, selection string, out io.Writer) error {
