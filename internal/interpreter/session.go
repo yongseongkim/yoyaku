@@ -157,26 +157,77 @@ func (s *Session) Audio(meta Audio, wav []byte) error {
 			return
 		}
 		if s.windows[meta.Track] == w {
-			text := strings.TrimSpace(r.Text)
-			if err != nil {
-				s.recovery(meta.Track, "recognition_error", err.Error())
-			} else if text == "" || utf8.RuneCountInString(text) > 4000 || r.Words == nil {
-				s.recovery(meta.Track, "recognition_error", "Missing aligned recognition text")
-			} else {
-				if text != w.text {
-					w.revision++
-				}
-				s.emit(Event{"type": "transcript", "track": meta.Track, "window_id": w.id, "revision": w.revision, "sequence": meta.Sequence, "text": text, "latency_ms": r.LatencyMS, "stt_prompt_version": r.PromptVersion})
-				if meta.Track == "shop" {
-					s.lastShop = text
-					s.updateCaption(w.id, text, w.revision, false)
-				}
-				s.observe(meta.Track, w, observation{meta: meta, text: text, words: r.Words, previous: s.lastShop})
-			}
+			s.applyRecognitionLocked(meta, w, r, err)
 		}
 		processed("processed")
 	}()
 	return nil
+}
+
+// Observe는 외부 모듈(예: 전화 모듈)이 이미 음성 인식(소리 → 텍스트)을 마친 결과를 받아
+// 번역 시점 판단(R/W), 확정, 자막·번역 출력 파이프라인만 실행한다.
+func (s *Session) Observe(meta Audio, r Recognition) error {
+	n, err := windowNumber(meta)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ctx.Err() != nil {
+		return nil
+	}
+	processed := func(reason string) {
+		s.emit(Event{"type": "audio.processed", "track": meta.Track, "window_id": meta.WindowID, "sequence": meta.Sequence, "reason": reason})
+	}
+	if n <= s.retired[meta.Track] {
+		processed("obsolete")
+		return nil
+	}
+	if s.working[meta.Track] {
+		processed("busy")
+		return nil
+	}
+	w := s.windows[meta.Track]
+	if w != nil && w.id != meta.WindowID {
+		return errors.New("Unconsumed audio must be continued or explicitly discarded")
+	}
+	if w == nil {
+		w = &window{id: meta.WindowID, number: n, first: map[string]time.Time{}, denied: map[string]bool{}}
+		s.windows[meta.Track] = w
+	}
+	if meta.Sequence <= w.sequence {
+		processed("duplicate")
+		return nil
+	}
+	if meta.Samples < w.samples {
+		return errors.New("Audio cannot shrink without consumption")
+	}
+	w.sequence = meta.Sequence
+	w.samples = meta.Samples
+	s.applyRecognitionLocked(meta, w, r, nil)
+	processed("processed")
+	return nil
+}
+
+func (s *Session) applyRecognitionLocked(meta Audio, w *window, r Recognition, err error) {
+	text := strings.TrimSpace(r.Text)
+	if err != nil {
+		s.recovery(meta.Track, "recognition_error", err.Error())
+		return
+	}
+	if text == "" || utf8.RuneCountInString(text) > 4000 || r.Words == nil {
+		s.recovery(meta.Track, "recognition_error", "Missing aligned recognition text")
+		return
+	}
+	if text != w.text {
+		w.revision++
+	}
+	s.emit(Event{"type": "transcript", "track": meta.Track, "window_id": w.id, "revision": w.revision, "sequence": meta.Sequence, "text": text, "latency_ms": r.LatencyMS, "stt_prompt_version": r.PromptVersion})
+	if meta.Track == "shop" {
+		s.lastShop = text
+		s.updateCaption(w.id, text, w.revision, false)
+	}
+	s.observe(meta.Track, w, observation{meta: meta, text: text, words: r.Words, previous: s.lastShop})
 }
 
 func (s *Session) observe(track string, w *window, o observation) {

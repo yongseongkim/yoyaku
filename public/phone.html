@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>yoyaku · 전화 통역 &amp; 히스토리</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/demo.css">
+  <link rel="stylesheet" href="/phone.css">
+  <script type="module" src="/phone.js"></script>
+</head>
+<body>
+<div id="phone-shell" class="shell phone-shell">
+  <header>
+    <a class="brand" href="/">y.<span>yoyaku <small>よやく</small></span></a>
+    <div><a class="text" href="/">문장 연습</a> · <a class="text" href="/live">연속 통역</a></div>
+  </header>
+  <main>
+    <div class="intro phone-intro">
+      <p class="eyebrow">전화 모듈 (STT·TTS·8 kHz PCMU) ⇄ 번역 모듈 ⇄ 모의 매장</p>
+      <h1>일본 가게 전화 통역과 <em>실시간 디버깅·통화 이력</em></h1>
+      <p>메인에서 테스트·디버깅 모드를 전환하며 양측 원어·번역 통화를 진행하고, 히스토리 탭에서 여태까지의 통화 이력과 녹음 WAV·파일 로그를 확인하세요.</p>
+    </div>
+
+    <nav class="phone-tabs" role="tablist" aria-label="전화 통역 탭">
+      <button id="tab-btn-main" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-main">
+        메인 (전화 통역) <span id="badge-turns" class="tab-badge">0</span>
+      </button>
+      <button id="tab-btn-history" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-history">
+        히스토리 (이력) <span id="badge-history" class="tab-badge">0</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: 메인 (전화 통역 + 테스트 ON/OFF + 디버깅 ON/OFF) -->
+    <section id="panel-main" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-main">
+      <section class="phone-control-card" aria-label="통화 모드 및 제어">
+        <div class="mode-switch-bar">
+          <div class="mode-switches">
+            <label id="test-mode-wrap" class="switch-control locked active" title="실제 전화(Twilio/SIP) 연동 전에는 테스트 모드 OFF를 선택할 수 없습니다.">
+              <input id="toggle-test-mode" class="switch-input" type="checkbox" role="switch" checked disabled aria-disabled="true">
+              <span>테스트 모드</span>
+              <span id="test-mode-lock-pill" class="switch-lock-pill">ON 고정 · 실제 전화 미연동</span>
+            </label>
+
+            <label id="debug-mode-wrap" class="switch-control">
+              <input id="toggle-debug-mode" class="switch-input" type="checkbox" role="switch">
+              <span>디버깅</span>
+              <span class="switch-sub">모듈 통신·파일 로그</span>
+              <span id="badge-logs" class="switch-count-pill">0</span>
+            </label>
+          </div>
+
+          <button id="phone-check" class="text" type="button">서비스 다시 확인</button>
+        </div>
+
+        <!-- 테스트 모드 ON 설정 영역 -->
+        <div id="test-mode-panel" class="live-settings">
+          <div class="controls">
+            <label class="checkbox"><input id="mock-shop-enabled" type="checkbox" checked> 로컬 LLM 모의 매장 직원 자동 응답 (Twilio 대체 Mock)</label>
+            <label class="checkbox"><input id="auto-greeting" type="checkbox" checked> 통화 시작 시 매장 첫 인사 8 kHz 송출</label>
+            <label class="checkbox"><input id="use-mic" type="checkbox" checked> 통화 중 한국어 마이크 사용</label>
+          </div>
+          <div class="field">
+            <label for="shop-scenario">가상 매장 상황 프리셋</label>
+            <select id="shop-scenario"><option value="available">기본 예약 가능 · 이자카야 사쿠라</option></select>
+          </div>
+          <div class="field">
+            <label for="phone-mic">한국어 입력 마이크</label>
+            <select id="phone-mic"><option value="">기본 마이크</option></select>
+          </div>
+          <div class="field" style="grid-column:1/-1">
+            <label for="shop-situation">매장 상황 설명 (자유롭게 수정 가능)</label>
+            <textarea id="shop-situation" rows="2" placeholder="예: 금요일 19시는 만석이고 20시부터 2~4명 가능. 알레르기와 성함을 확인한 뒤 접수."></textarea>
+          </div>
+        </div>
+
+        <!-- 실제 전화 모드 영역 (추후 Twilio/SIP 연동 시 테스트 OFF로 전환 가능) -->
+        <div id="real-phone-panel" hidden>
+          <div class="real-phone-notice">
+            실제 일본 가게 번호 발신은 Twilio Media Streams 또는 SIP/PBX 회선 연동 후 활성화됩니다.
+          </div>
+          <div class="live-settings">
+            <div class="field">
+              <label for="shop-phone-number">가게 전화번호 (일본)</label>
+              <input id="shop-phone-number" type="tel" placeholder="예: +81-3-1234-5678" disabled>
+            </div>
+            <div class="field">
+              <label>회선 상태</label>
+              <p style="margin:8px 0 0;font-size:13px;color:#6c7d6e">Twilio / SIP 미연결</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="call-action-row">
+          <div class="call-action-buttons">
+            <button id="phone-start" class="primary" type="button" disabled>모의 매장 전화 시작</button>
+            <button id="phone-stop-output" class="secondary" type="button" disabled>일본어 송출 중단</button>
+            <button id="phone-end" class="secondary" type="button" disabled>통화 종료</button>
+          </div>
+          <div class="mic-meter-box">
+            <span>내 마이크</span>
+            <div class="level" aria-label="한국어 마이크 음량"><div id="phone-user-level"></div></div>
+          </div>
+        </div>
+
+        <div class="phone-status-strip">
+          <span id="phone-status" class="status-pill" role="status">준비</span>
+          <span id="phone-health">로컬 통역 서비스 확인 중…</span>
+          <span id="phone-telemetry" hidden>전화 회선 대기 중</span>
+          <span id="phone-log-path" class="log-path-pill" hidden></span>
+        </div>
+      </section>
+
+      <div id="phone-error" class="error" role="alert" hidden></div>
+
+      <div id="main-workspace" class="main-workspace">
+        <!-- 좌측(또는 단독): 메인 양측 원어 + 번역 대화 -->
+        <div class="main-chat-col">
+          <div class="practice">
+            <div class="practice-heading">
+              <h2>실시간 통화 대화 (원어 + 번역)</h2>
+              <span style="margin-left:auto;font-size:12px;color:#6c7d6e">좌: 상대방(JA → KO) · 우: 나(KO → JA)</span>
+            </div>
+            <div id="phone-conversation" class="phone-conversation" role="log" aria-live="polite" aria-label="전화 통역 대화">
+              <div class="empty">
+                <h3>전화를 시작해 대화를 확인하세요</h3>
+                <p>상대방(매장)의 일본어 원어+한국어 번역, 내가 말한 한국어 원어+일본어 번역이 나란히 표시됩니다. 우측 상단 <strong>디버깅</strong>을 켜면 모듈 간 전달 과정을 실시간으로 함께 볼 수 있습니다.</p>
+              </div>
+            </div>
+          </div>
+
+          <details id="manual-tools-box" class="manual-tools">
+            <summary>수동 테스트 도구: 고정 점원 대사 / WAV 파일 직접 주입</summary>
+            <p style="font-size:12px;color:#687969;margin:8px 0">모의 매장 자동 응답과 별개로, 특정 점원 대사나 로컬 WAV 파일(예: YouTube 예약 음원)을 8 kHz 전화 회선이나 사용자 입력으로 직접 넣어 테스트할 수 있습니다.</p>
+            <div id="shop-sample-buttons" class="turn-controls"></div>
+            <div class="manual-wav-grid">
+              <div class="field">
+                <label for="inject-phone-wav">일본어 WAV를 전화 회선(매장 쪽)에 주입</label>
+                <input id="inject-phone-wav" type="file" accept=".wav,audio/wav" disabled>
+              </div>
+              <div class="field">
+                <label for="inject-user-wav">한국어 WAV를 사용자 입력(내 쪽)에 주입</label>
+                <input id="inject-user-wav" type="file" accept=".wav,audio/wav" disabled>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- 우측: 디버깅 ON일 때만 노출되는 실시간 모듈 흐름 + 파일 로그 패널 -->
+        <aside id="main-debug-col" class="main-debug-col" aria-label="실시간 모듈 디버깅" hidden>
+          <div id="pipeline-board" class="pipeline-board" aria-label="모듈별 통신 현황"></div>
+
+          <div class="practice">
+            <div class="practice-heading">
+              <h2>모듈 간 통신 로그</h2>
+              <span id="debug-file-info" style="margin-left:auto;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#5a6e5d">module-comm.jsonl 대기 중</span>
+            </div>
+            <div class="debug-toolbar">
+              <select id="debug-filter-module" aria-label="모듈 필터">
+                <option value="">전체 모듈</option>
+                <option value="browser">브라우저</option>
+                <option value="phone_module">전화 모듈</option>
+                <option value="stt">STT (Whisper)</option>
+                <option value="translator">번역 모듈</option>
+                <option value="tts">TTS (Kyoko)</option>
+                <option value="phone_line">전화 회선 (8 kHz)</option>
+                <option value="mock_shop">모의 매장</option>
+                <option value="local_llm">로컬 LLM</option>
+              </select>
+              <select id="debug-filter-track" aria-label="트랙 필터">
+                <option value="">전체 트랙</option>
+                <option value="user">내 발화</option>
+                <option value="shop">매장</option>
+                <option value="system">시스템</option>
+              </select>
+              <input id="debug-filter-query" type="search" placeholder="이벤트·문구 검색…">
+              <label class="checkbox"><input id="debug-hide-ack" type="checkbox" checked> processed 숨김</label>
+              <label class="checkbox"><input id="debug-autoscroll" type="checkbox" checked> 자동 스크롤</label>
+              <a id="debug-download-log" class="secondary btn-sm" href="#" hidden>JSONL 저장</a>
+            </div>
+            <div id="debug-log-list" class="comm-log-list">
+              <p class="empty">통화를 시작하면 모듈 간 모든 전달 과정이 파일 로그(.jsonl)로 기록되며 여기에 실시간 표시됩니다.</p>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: 히스토리 (여태까지 통화 이력 · 녹음 WAV 파형 · 대화 · 파일 로그) -->
+    <section id="panel-history" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-history" hidden>
+      <div class="history-layout">
+        <aside class="history-sidebar" aria-label="여태까지 통화 이력 목록">
+          <div class="history-sidebar-head">
+            <h2>통화 이력 목록</h2>
+            <button id="history-refresh" class="text" type="button">새로고침</button>
+          </div>
+          <div class="history-search-bar">
+            <input id="history-search" type="search" placeholder="세션 ID · 프리셋 · 모델 검색…">
+          </div>
+          <div id="history-list" class="history-list">
+            <p class="empty" style="padding:18px 8px;font-size:12px">저장된 통화 이력이 아직 없습니다.</p>
+          </div>
+        </aside>
+
+        <div id="history-detail" class="history-detail">
+          <div class="empty" style="padding:48px 20px">
+            <h3>좌측에서 통화 이력을 선택하세요</h3>
+            <p>여태까지 진행한 통화의 전체 녹음 WAV, 발화별 WAV 파형, 양측 원어·번역 대화 기록, 저장된 모듈 통신 파일 로그(JSONL)를 확인할 수 있습니다.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>yoyaku よやく <span>전화 통역 메인(테스트·디버깅 모드) · 여태까지 통화 이력 및 WAV 녹음.</span></footer>
+</div>
+</body>
+</html>

@@ -13,9 +13,11 @@ import (
 	"path/filepath"
 	"time"
 	"yoyaku/internal/app"
+	"yoyaku/internal/interpreter"
 	"yoyaku/internal/model"
 	"yoyaku/internal/nativewhisper"
 	"yoyaku/internal/phone"
+	"yoyaku/internal/phonebridge"
 	"yoyaku/internal/speech"
 	"yoyaku/internal/worker"
 )
@@ -61,7 +63,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 예약 연습과 모의 통화
   scenarios list|show CASE|json  예약 상황 목록이나 특정 대화를 봅니다. json은 전체 대화를 출력합니다.
   decision list|run CASE         판단 사례를 보거나, 가상 인식 결과를 실제 LLM에 보내 R/W 응답을 확인합니다.
-  phone-demo                     모의 전화 앱과 Twilio 모의 서버를 함께 실행합니다.
+  phone-demo                     입력형 모의 전화 앱(:3000)과 Twilio 모의 서버(:3001)를 함께 실행합니다.
   mock                           Twilio 모의 서버만 실행합니다.
 
 점검과 실험
@@ -69,6 +71,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
   check                          실행 중인 LLM으로 번역 시점 판단과 번역을 점검합니다.
   check-audio WAV ko|ja          WAV 파일을 한국어 또는 일본어로 인식한 결과를 봅니다.
   check-live                     합성 음성으로 양방향 통역 연결을 점검합니다.
+  replay-audio [옵션] WAV ko|ja  WAV를 연속 통역처럼 누적 전송하며 전화 음질 열화(--phone)와 스트리밍 지표를 기록합니다.
   benchmark [disfluency]         기본 문구로 모델을 평가합니다. disfluency는 머뭇거림과 예약 의도를 시험합니다.`)
 		return nil
 	case "setup":
@@ -164,7 +167,9 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 	case "check-audio":
 		return checkAudio(ctx, *root, args[1:], out)
 	case "check-live":
-		return checkLive(ctx, *root, out)
+		return checkLive(ctx, *root, *addr, out)
+	case "replay-audio":
+		return replayAudioCommand(ctx, *root, *addr, args[1:], out)
 	case "benchmark":
 		return benchmark(ctx, *root, args[1:], out)
 	case "scenarios":
@@ -306,8 +311,26 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 			return err
 		}
 		defer handler.Close()
+		bridge := phonebridge.NewServer(ctx, phonebridge.ServerConfig{
+			Root:        root,
+			AcquireLive: handler.AcquireLiveSession,
+			NewTranslator: func(sctx context.Context, modelName string) (phonebridge.Translator, error) {
+				return interpreter.New(sctx, client, modelName, interpreter.Options{}), nil
+			},
+			Transcriber: client,
+			Synthesizer: phonebridge.SynthesizerFunc(app.SynthesizeWAV),
+			ShopResponder: phonebridge.ShopResponderFunc(func(rctx context.Context, sysPrompt string, history []phonebridge.ShopTurn) (string, error) {
+				turns := make([]worker.ShopTurn, 0, len(history))
+				for _, t := range history {
+					turns = append(turns, worker.ShopTurn{Role: t.Role, Content: t.Content})
+				}
+				return client.ShopReply(rctx, sysPrompt, turns)
+			}),
+		})
+		defer bridge.Close()
+		handler.MountPhone(bridge)
 		start("web", handler)
-		fmt.Fprintf(out, "Go interpreter: http://%s/live (rehearsal: /)\n", addr)
+		fmt.Fprintf(out, "Go interpreter: http://%s/live (rehearsal: /, phone bridge: /phone)\n", addr)
 	}
 	select {
 	case <-ctx.Done():

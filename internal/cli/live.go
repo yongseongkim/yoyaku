@@ -16,11 +16,14 @@ import (
 	"yoyaku/internal/pcm"
 )
 
-func checkLive(parent context.Context, root string, out io.Writer) error {
+func checkLive(parent context.Context, root, addr string, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(parent, 100*time.Second)
 	defer cancel()
-	base := "http://127.0.0.1:3002"
-	conn, _, err := websocket.Dial(ctx, "ws://127.0.0.1:3002/api/live", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {base}}})
+	if addr == "" {
+		addr = "127.0.0.1:3002"
+	}
+	base := "http://" + addr
+	conn, _, err := websocket.Dial(ctx, "ws://"+addr+"/api/live", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {base}}})
 	if err != nil {
 		return err
 	}

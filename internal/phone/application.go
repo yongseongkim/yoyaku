@@ -603,6 +603,10 @@ func (a *Application) socket(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "Invalid stream signature")
 		return
 	}
+	// 모의 통화 미디어 스트림은 HTTP 요청 읽기 기한보다 오래 유지되므로 업그레이드 전에 기한을 해제한다.
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Time{})
+	_ = controller.SetWriteDeadline(time.Time{})
 	conn, e := websocket.Accept(w, r, &websocket.AcceptOptions{})
 	if e != nil {
 		return

@@ -257,6 +257,22 @@ func TestLiveSocketRealHTTPAdaptersAndNoInheritedBodyDeadline(t *testing.T) {
 	if response := h.post(t, "/api/translate", map[string]string{"track": "user", "text": "두 명입니다."}); response.StatusCode != 409 {
 		t.Fatal("competing rehearsal accepted")
 	}
+	if response := h.post(t, "/api/speak", map[string]string{"text": "四人です。", "source": "rehearsal"}); response.StatusCode != 409 {
+		t.Fatal("competing rehearsal TTS accepted during live session")
+	}
+	if response := h.post(t, "/api/speak", map[string]string{"text": "四人です。"}); response.StatusCode != 200 {
+		t.Fatal("live TTS rejected during live session")
+	}
+	healthResp, err := http.Get(h.server.URL + "/api/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer healthResp.Body.Close()
+	var health Health
+	_ = json.NewDecoder(healthResp.Body).Decode(&health)
+	if !health.LiveActive {
+		t.Fatal("health did not report active live session")
+	}
 	writeSocket(t, conn, map[string]string{"type": "user.stop_output", "command_id": "stop-1"})
 	clear := readUntil(t, conn, "playback.clear")
 	if clear["next_generation"] != float64(1) {
@@ -269,13 +285,13 @@ func TestForeignOriginAndConcurrentSessionRejected(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	_, response, err := websocket.Dial(ctx, strings.Replace(h.server.URL, "http:", "ws:", 1)+"/api/live", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{"https://example.com"}}})
-	if err == nil || response.StatusCode != 403 {
-		t.Fatal("foreign origin accepted")
+	if err == nil || response == nil || response.StatusCode != 403 {
+		t.Fatalf("foreign origin accepted or failed unexpectedly: err=%v resp=%v", err, response)
 	}
 	h.dial(t)
 	_, response, err = websocket.Dial(ctx, strings.Replace(h.server.URL, "http:", "ws:", 1)+"/api/live", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{h.server.URL}}})
-	if err == nil || response.StatusCode != 409 {
-		t.Fatal("concurrent live accepted")
+	if err == nil || response == nil || response.StatusCode != 409 {
+		t.Fatalf("concurrent live accepted or failed unexpectedly: err=%v resp=%v", err, response)
 	}
 	if h.recognized.Load() != 0 {
 		t.Fatal("untrusted requests reached ASR")
@@ -359,5 +375,31 @@ func TestCanonicalWAVValidation(t *testing.T) {
 	}
 	if ValidateWAV(make([]byte, 640046)) == nil || ValidateWAV(make([]byte, 44)) == nil {
 		t.Fatal("unbounded WAV accepted")
+	}
+}
+
+func TestPhoneBridgeSessionLockBlocksCompetingModes(t *testing.T) {
+	h := apiSetup(t)
+	release, model, err := h.app.AcquireLiveSession(t.Context())
+	if err != nil || model != "gemma26b" {
+		t.Fatalf("acquire failed: model=%q err=%v", model, err)
+	}
+	if resp := h.post(t, "/api/translate", map[string]string{"track": "user", "text": "두 명입니다."}); resp.StatusCode != 409 {
+		t.Fatalf("rehearsal translate accepted during phone bridge: %d", resp.StatusCode)
+	}
+	if resp := h.post(t, "/api/models/switch", map[string]string{"profile": "4b"}); resp.StatusCode != 409 {
+		t.Fatalf("model switch accepted during phone bridge: %d", resp.StatusCode)
+	}
+	if resp := h.post(t, "/api/speak", map[string]string{"text": "四人です。", "source": "rehearsal"}); resp.StatusCode != 409 {
+		t.Fatalf("rehearsal speak accepted during phone bridge: %d", resp.StatusCode)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, resp, err := websocket.Dial(ctx, strings.Replace(h.server.URL, "http:", "ws:", 1)+"/api/live", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{h.server.URL}}}); err == nil || resp == nil || resp.StatusCode != 409 {
+		t.Fatalf("live socket accepted during phone bridge: err=%v resp=%v", err, resp)
+	}
+	release()
+	if resp := h.post(t, "/api/translate", map[string]string{"track": "user", "text": "두 명입니다."}); resp.StatusCode != 200 {
+		t.Fatalf("rehearsal remained blocked after release: %d", resp.StatusCode)
 	}
 }

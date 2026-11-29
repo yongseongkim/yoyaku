@@ -34,9 +34,11 @@ type Server struct {
 	mu                           sync.Mutex
 	active                       int
 	upgrading, switching, closed bool
+	phoneActive                  bool
 	upgradeSequence              uint64
 	live                         *interpreter.Session
 	conn                         *websocket.Conn
+	phoneHandler                 http.Handler
 	Synthesize                   func(context.Context, string) ([]byte, error)
 }
 type step struct {
@@ -61,6 +63,7 @@ type Health struct {
 	Speech      bool     `json:"speech"`
 	Languages   []string `json:"languages"`
 	Live        bool     `json:"live"`
+	LiveActive  bool     `json:"live_active"`
 	Local       bool     `json:"local"`
 	Engine      string   `json:"engine"`
 }
@@ -106,8 +109,11 @@ func sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	return origin == "" || origin == "http://"+r.Host
 }
+func isJSONContentType(r *http.Request) bool {
+	return strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])) == "application/json"
+}
 func readJSON(w http.ResponseWriter, r *http.Request, max int64, value any) error {
-	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
+	if !isJSONContentType(r) {
 		return errors.New("JSON 요청이 필요합니다")
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, max))
@@ -116,7 +122,60 @@ func readJSON(w http.ResponseWriter, r *http.Request, max int64, value any) erro
 	}
 	return json.Unmarshal(data, value)
 }
+// MountPhone은 단일 노드 전화 오디오 브리지 핸들러(/phone, /phone.js, /api/phone/*)를 연결한다.
+func (s *Server) MountPhone(handler http.Handler) {
+	s.mu.Lock()
+	s.phoneHandler = handler
+	s.mu.Unlock()
+}
+
+// AcquireLiveSession은 전화 통역 브리지가 단일 실시간 통역 세션을 점유할 수 있도록 잠금을 획득한다.
+func (s *Server) AcquireLiveSession(ctx context.Context) (func(), string, error) {
+	s.mu.Lock()
+	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {
+		s.mu.Unlock()
+		return nil, "", errors.New("Another media session is active")
+	}
+	s.upgrading = true
+	s.upgradeSequence++
+	claim := s.upgradeSequence
+	s.mu.Unlock()
+
+	h := s.Health(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.upgradeSequence == claim {
+		s.upgrading = false
+	}
+	if s.closed {
+		return nil, "", errors.New("Server is closed")
+	}
+	if !h.Live || h.Model == nil {
+		return nil, "", errors.New("Start a general LLM and Korean/Japanese speech worker")
+	}
+	if s.live != nil || s.phoneActive || s.switching || s.active > 0 {
+		return nil, "", errors.New("Another media session is active")
+	}
+	s.phoneActive = true
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.phoneActive = false
+			s.mu.Unlock()
+		})
+	}
+	return release, *h.Model, nil
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	phoneHandler := s.phoneHandler
+	s.mu.Unlock()
+	if phoneHandler != nil && (r.URL.Path == "/phone" || r.URL.Path == "/phone.js" || r.URL.Path == "/phone.css" || strings.HasPrefix(r.URL.Path, "/api/phone/")) {
+		phoneHandler.ServeHTTP(w, r)
+		return
+	}
 	if r.URL.Path == "/api/live" {
 		s.socket(w, r)
 		return
@@ -168,7 +227,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 503, "서비스가 종료되거나 모델을 불러오고 있습니다.")
 		return
 	}
-	if (s.live != nil || s.upgrading) && r.URL.Path != "/api/speak" {
+	if (s.live != nil || s.phoneActive || s.upgrading) && r.URL.Path != "/api/speak" {
 		s.mu.Unlock()
 		failure(w, 409, "연속 통역을 종료한 뒤 문장 연습을 사용해 주세요.")
 		return
@@ -208,10 +267,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Text  string `json:"text"`
-		Track string `json:"track"`
+		Text   string `json:"text"`
+		Track  string `json:"track"`
+		Source string `json:"source"`
 	}
-	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
+	if !isJSONContentType(r) {
 		failure(w, 415, "JSON 요청이 필요합니다.")
 		return
 	}
@@ -225,6 +285,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/speak" {
+		if body.Source == "rehearsal" {
+			s.mu.Lock()
+			liveActive := s.live != nil || s.phoneActive || s.upgrading
+			s.mu.Unlock()
+			if liveActive {
+				failure(w, 409, "연속 통역을 종료한 뒤 문장 연습을 사용해 주세요.")
+				return
+			}
+		}
 		data, err := s.Synthesize(ctx, body.Text)
 		if err != nil {
 			failure(w, 503, "일본어 음성 합성에 실패했습니다.")
@@ -289,10 +358,13 @@ func (s *Server) Health(parent context.Context) Health {
 		}
 	}
 	h.Live = h.Translation && !m.model.TranslationOnly && h.Speech && sp.data["incremental_windows"] == true && ja
+	s.mu.Lock()
+	h.LiveActive = s.live != nil || s.phoneActive || s.upgrading
+	s.mu.Unlock()
 	return h
 }
 func (s *Server) switchModel(w http.ResponseWriter, r *http.Request) {
-	if strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
+	if !isJSONContentType(r) {
 		failure(w, 415, "JSON 요청이 필요합니다.")
 		return
 	}
@@ -308,7 +380,7 @@ func (s *Server) switchModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.live != nil || s.upgrading || s.switching || s.active > 0 {
+	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {
 		s.mu.Unlock()
 		failure(w, 409, "진행 중인 작업이나 연속 통역을 종료한 후 모델을 바꿔 주세요.")
 		return
@@ -346,7 +418,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.live != nil || s.upgrading || s.switching || s.active > 0 {
+	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {
 		s.mu.Unlock()
 		failure(w, 409, "Another media session is active")
 		return
@@ -489,6 +561,11 @@ func (s *Server) Close() {
 		_ = conn.CloseNow()
 	}
 }
+// SynthesizeWAV는 macOS Kyoko 음성으로 일본어 문장을 PCM16 WAV 바이트로 합성한다.
+func SynthesizeWAV(ctx context.Context, text string) ([]byte, error) {
+	return synthesize(ctx, text)
+}
+
 func synthesize(ctx context.Context, text string) ([]byte, error) {
 	if runtime.GOOS != "darwin" {
 		return nil, errors.New("Japanese synthesis requires macOS Kyoko")

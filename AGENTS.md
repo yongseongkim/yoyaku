@@ -4,7 +4,7 @@
 
 Yoyaku helps a Korean-speaking customer (B) make sense of a Japanese-speaking shop employee (A) during a reservation conversation. Caption everything A says, including a request to hold or a brief acknowledgment. B decides what to say, when to speak, and whether to book. In a live session, play Japanese audio only for words B has spoken and the interpreter has committed.
 
-The decision model decides whether the text heard so far expresses a complete thought. It returns exactly `R` for ready or `W` for wait. Keep automated replies, `wait/respond/cut` policies, generated backchannels, and automatic booking approval out of the interpreter. A translation should preserve who said what, especially when someone corrects a name or party size, adds a condition, or asks for a booking that the shop has yet to confirm. Check dates, negation, and the order of corrections as well.
+The decision model decides whether the text heard so far expresses a complete thought. It returns exactly `R` for ready or `W` for wait. Keep automated replies, `wait/respond/cut` policies, generated backchannels, and automatic booking approval out of the interpreter. Test-only remote callee simulators such as `MockShopPeer` (`internal/phonebridge`) and `Client.ShopReply` (`internal/worker`) must stay strictly outside `internal/interpreter`. A translation should preserve who said what, especially when someone corrects a name or party size, adds a condition, or asks for a booking that the shop has yet to confirm. Check dates, negation, and the order of corrections as well.
 
 Use the Korean README to run the app or try a reservation. Check the specification before changing behavior and the benchmark record before rerunning an experiment. Write project documentation and source comments in Korean. Keep this contributor guide in English and use the speaker's language for dialogue examples. [User guide](README.md) · [Specification](SPEC.md) · [Benchmark record](benchmark/README.md)
 
@@ -12,43 +12,49 @@ Use the Korean README to run the app or try a reservation. Check the specificati
 
 - Build the backend, installer, model manager, CLI, and tests in Go. The launcher uses `.local-go/go/bin/go` first, then Go 1.25 or later on `PATH`. The full audio app requires macOS, Cgo, Xcode Command Line Tools, and the Kyoko Japanese voice. Keep JavaScript in the browser for capture, UI, and playback. Use Cgo to call whisper.cpp and let the native C++/Metal engines run inference. The earlier MLX experiments used Python. Run new app benchmarks through the Go CLI. [Go module](go.mod) · [toolchain pin](go-toolchain.json)
 - Run `./yoyaku setup` to download and verify the pinned engines and default weights, then `./yoyaku serve`. The Gemma and Whisper weight files alone take about 14.62 GB and 0.49 GB on disk. We measured the models on a Mac with 48 GiB of unified memory. We have yet to measure the minimum memory needed to run the whole app. [Model pins](models.json) · [engine pins](native-runtimes.json)
-- The rehearsal at `/` accepts microphone or typed replies. For continuous interpretation at `/live`, grant browser audio permissions and select a language for each input. Duplex capture uses a Korean microphone plus Japanese tab audio, or two distinct input devices. A single input supports one direction.
+- The rehearsal at `/` accepts microphone or typed replies. For continuous interpretation at `/live`, grant browser audio permissions and select a language for each input; duplex capture uses a Korean microphone plus Japanese tab audio, or two distinct input devices, while a single input supports one direction. For single-node phone interpretation at `/phone`, the browser uses plain HTTP and SSE (no WebSocket) with a Korean microphone (or injected WAVs) connected to an in-process 8 kHz PCMU `LocalPhone` line and an optional local-LLM `MockShopPeer`.
 
 ```text
 Browser /      -- HTTP (script, text or recording) --+
 Browser /live  -- WebSocket (audio per track) -------+--> Go app :3002
-                                                           |
-                                            rehearsal or live interpreter
-                                                           |
-                                              worker queues and HTTP
-                                                  |             |
-                                                  v             v
-                                         speech :8092      llama-server :8091
-                                          Cgo/Whisper      one GGUF child
-                                                               ^
-Go model manager :8093 ----------------------------------------+ start/stop/switch
+Browser /phone -- HTTP + SSE (mic WAV, captions) ----+      |
+                                                            +-- rehearsal (/) or live interpreter (/live)
+                                                            +-- phonebridge (/phone, single-node, no WS)
+                                                            |     +-- STT / TTS / 8 kHz PCMU (LocalPhone)
+                                                            |     +-- text stream --> interpreter.Session.Observe
+                                                            |     +-- test-only MockShopPeer (local LLM)
+                                                            |
+                                                            +-- worker queues and HTTP
+                                                                  |             |
+                                                                  v             v
+                                                         speech :8092      llama-server :8091
+                                                          Cgo/Whisper      one GGUF child
+                                                                               ^
+Go model manager :8093 --------------------------------------------------------+ start/stop/switch
 Browser -- /api/speak --> Go app --> macOS say (Kyoko) -- WAV --> browser playback
 
 Separate process: ./yoyaku phone-demo
 Browser :3000 <--> scripted Go phone app <--> mock Twilio provider :3001
 ```
 
-`serve` runs the app, speech server, and manager in one Go process. Workers send inference requests directly to the llama.cpp child. Keep listeners on loopback and the LLM credential server-side. Serialize model switches and check model identity before and after inference. The web app allows one live session at a time. While it is open, the user must end it before starting a rehearsal or switching models in the UI. Translation-only profiles support sentence rehearsal. Live sessions need a profile that can both judge and translate.
+`serve` runs the app, phone bridge, speech server, and manager in one Go process. Workers send inference requests directly to the llama.cpp child through a serialized single-slot LLM queue. Keep listeners on loopback and the LLM credential server-side. Serialize model switches and check model identity before and after inference. The web app allows one active real-time session (`/live` or `/phone`) at a time. While it is open, the user must end it before starting another session, running rehearsal speech playback, or switching models in the UI. Translation-only profiles support sentence rehearsal. Live sessions, `/phone` interpretation, and `MockShopPeer` replies need a general profile that can both judge and translate.
 
-The phone demo can simulate calls with a phrasebook. It handles signed webhooks and TwiML, sends and receives 8 kHz PCMU audio over Media Streams, and supports playback marks and clears. The test harness delivers the employee's scripted text on a separate control channel. Connecting the audio to the interpreter, registering with a PBX over SIP, and calling public phone numbers are future work. [Phone demo specification](SPEC.md#전화-모의-환경)
+In `internal/phonebridge`, audio I/O stays in the phone module (`Transcriber` STT for microphone 16 kHz WAV and inbound 8 kHz PCMU phone audio, `Synthesizer` TTS → 8 kHz PCMU via `PhoneSink`, and `mark`/`clear` playback control), while `internal/interpreter` stays pure text-stream via `Session.Observe` (`Translator` interface) so progressive input such as `"2명으로"` → `"2명으로 예약하려고"` → `"2명으로 예약하려고 하는데요."` commits and speaks once without duplicates. `LocalPhone` simulates 20 ms 8 kHz PCMU frames in-process with no WebSockets, and `MockShopPeer` stands in for a remote restaurant callee during local testing by generating short Japanese replies via the active local LLM on `mark` delivery and injecting them back as 8 kHz PCMU audio. Replacing `LocalPhone`/`PhoneSink` with real Twilio Media Streams or SIP/PBX trunks for public phone numbers remains future work. The standalone `phone-demo` (`internal/phone`, `:3000`/`:3001`) still exercises signed webhooks, TwiML, and Media Streams frames with scripted phrases on a separate control channel. [Phone demo specification](SPEC.md#전화-모의-환경)
 
 ## Code and shared inputs
 
 | Location | Responsibility |
 | --- | --- |
 | `internal/decision` | Model input contract, R/W validation, and stream fixture loading |
-| `internal/interpreter` | Stabilization, source commits, caption revisions, ordered playback, output generations, and cancellation |
+| `internal/interpreter` | Stabilization, source commits, pure text-stream `Observe` entrypoint, caption revisions, ordered playback, output generations, and cancellation |
 | `internal/scenario` | Shared reservation scenario loader and validation for the UI, CLI, and tests |
-| `internal/app`, `public` | Microphone rehearsal and continuous interpretation |
-| `internal/worker` | Source-only model requests, model identity, queues, cancellation, and deadlines |
+| `internal/app`, `public` | Microphone rehearsal (`/`), continuous interpretation (`/live`), phone bridge UI (`/phone`), and single-session locking |
+| `internal/worker` | Source-only judge/translate requests, test-only `ShopReply` for `MockShopPeer`, model identity, queues, cancellation, and deadlines |
 | `internal/model`, `internal/speech`, `internal/nativewhisper` | Asset installation, process ownership, and speech recognition |
-| `internal/phone` | Independent Twilio mock and scripted phone app |
-| `internal/cli`, `internal/research` | Entrypoints, replay, explicit experiments, and benchmark verification |
+| `internal/pcm` | 16 kHz WAV decoding, 8 kHz G.711 μ-law (PCMU) codecs/upsampler, and telephony degradation (bandpass and restaurant noise) |
+| `internal/phonebridge` | Single-node phone module (STT, TTS → 8 kHz PCMU, `LocalPhone`, `PhoneSink`), `Translator` interface wiring, per-session module file logger (`module-comm.jsonl`) & WAV recorder (`SessionRecorder`), HTTP/SSE `/phone` server & history APIs, and test-only `MockShopPeer` |
+| `internal/phone` | Independent Twilio mock (`:3001`) and scripted phone app (`:3000`) |
+| `internal/cli`, `internal/research` | Entrypoints, decision replay, telephony audio replay (`replay-audio`), explicit experiments, and benchmark verification |
 | [Reservation scenarios](testdata/reservations/scenarios.json) | Single source for 15 practice dialogues and their manual checks |
 | [Decision streams](testdata/decision/streams.json) | 12 timed sequences for controller state transitions |
 | [Readiness probes](testdata/decision/readiness.json) | 48 original semantic completeness probes |
@@ -83,7 +89,7 @@ Have the UI, CLI, and tests read the same scenarios through the loader or API. W
 
 ## Decision maker and stream tests
 
-Whisper transcribes a growing 16 kHz mono PCM16 recording and supplies timestamps for its tokens. Before asking the LLM for a decision, the Go controller must see the same candidate text twice and see it stay stable for 600 ms. It also needs either 400 ms of audio after the candidate or 700 ms of quiet. If the LLM returns `R`, check that the source and its alignment are still current, the session is open, and the deadline has not passed. Commit only the aligned portion and keep the remaining audio for the next pass. Silence alone cannot settle an unfinished condition, negation, or correction.
+Whisper transcribes a growing 16 kHz mono PCM16 recording and supplies timestamps for its tokens (`Session.Audio` runs Whisper inside the interpreter for `/live`, whereas `Session.Observe` lets `internal/phonebridge` pass pre-transcribed text and word timestamps through the exact same state machine). Before asking the LLM for a decision, the Go controller must see the same candidate text twice and see it stay stable for 600 ms. It also needs either 400 ms of audio after the candidate or 700 ms of quiet. If the LLM returns `R`, check that the source and its alignment are still current, the session is open, and the deadline has not passed. Commit only the aligned portion and keep the remaining audio for the next pass. Silence alone cannot settle an unfinished condition, negation, or correction.
 
 A can have provisional Korean captions while the model is still waiting.
 If recognition only appends words, a translation of the unchanged prefix can appear while the full caption is pending.
@@ -108,12 +114,14 @@ Send the judge only the observed text, source language, and the previous utteran
 
 | Test file in `internal/interpreter` | Behavior covered |
 | --- | --- |
-| `decision_test.go` | Stability, incomplete clauses, corrections, prefix consumption, invalid labels and alignment |
+| `decision_test.go` | Stability, incomplete clauses, corrections, prefix consumption, text-stream `Observe` single-commit behavior, invalid labels and alignment |
 | `decision_stream_test.go` | Replay of the shared timed cases, individually or together |
 | `captions_test.go` | Source revision, provisional captions, discarding late results |
 | `playback_test.go` | FIFO, output generations, stop, and matching clear acknowledgments |
 | `scenarios_test.go` | Delivery of all A/B source turns |
 | `session_test.go` | Input validation, lifetime, deadlines, and backpressure |
+
+`internal/phonebridge/bridge_test.go` covers the single-node phone module (`LocalPhone`, `Transcriber`, `Synthesizer`, `Translator.Observe` separation, `MockShopPeer` loop, `clear`/`mark` cancellation, and `SessionRecorder` JSONL logs + WAV history APIs) without WebSockets or real models.
 
 ## Verification and manual checks
 
@@ -135,7 +143,7 @@ Run the most relevant tests first. Include the race detector when changing state
 ./yoyaku decision run ko-condition-pause
 ```
 
-`decision run CASE` replays virtual ASR observations through the actual Go controller and active LLM. Its clock is simulated and the run bypasses microphone capture, STT, translation, and TTS. Use `./yoyaku check-live` with the app running and the live session free for a synthetic-audio integration check.
+`decision run CASE` replays virtual ASR observations through the actual Go controller and active LLM. Its clock is simulated and the run bypasses microphone capture, STT, translation, and TTS. Use `./yoyaku check-live` with the app running and no active `/live` or `/phone` session for a synthetic-audio integration check. Use `./yoyaku replay-audio --phone --snr 12 path.wav ja` to stream a local WAV incrementally against `/api/live` through telephony degradation (300–3,400 Hz bandpass, 8 kHz PCMU round-trip, and deterministic restaurant noise) and write revision/commit metrics to `.artifacts/replay-audio/`. For interactive end-to-end phone testing without Twilio, open `/phone` with a general LLM loaded and converse with `MockShopPeer` presets (or inject WAVs through the manual test panel).
 
 On the rehearsal page, inspect the ASR source first, compare the translation, then record manual checks. The user explicitly downloads the record. Use generated audio or a virtual MediaStream in browser automation. State whether a result used a fake or real model, synthetic or live speech, and manual or automated evaluation. Report delivery failures separately from linguistic errors.
 

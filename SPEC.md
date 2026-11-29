@@ -107,8 +107,11 @@ Basic 인증을 쓰는 REST 요청, 서명된 웹훅, TwiML, Media Streams의 `s
 재생을 취소한 답변은 `clear` 확인이 와도 전달 완료로 기록하지 않는다.
 같은 통화 생성 요청을 다시 받으면 프로세스에 보관한 성공 또는 실패 기록을 돌려줘 중복 발신을 막는다.
 날짜·시간·인원·이름·가격·취소 조건이 바뀌면 점원 확인과 사용자 승인을 다시 받아야 한다.
-이 모드에서는 미리 준비한 문구로 대화한다.
-모의 통화 음성을 실제 인식기와 통역 모델에 연결하는 작업은 남아 있다.
+이 모드(`phone-demo`)에서는 미리 준비한 문구로 대화한다.
+전화 오디오 입출력과 번역 모듈의 연결은 별도 패키지 `internal/phonebridge`가 맡는다.
+`phonebridge`는 한 노드(같은 Go 프로세스) 안에서 WebSocket 없이 전화 모듈이 소리↔텍스트(`Transcriber` STT, `Synthesizer` TTS → 8 kHz PCMU)를 전담하고, 번역 모듈(`Translator.Observe`)에는 텍스트와 단어 끝 시각 스트림만 전달해 번역 시점 판단(R/W)·확정·번역 출력을 분리한다.
+전화 상대가 없는 로컬 테스트를 위해 통역기 바깥에 `MockShopPeer`를 두어, 미리 지정한 매장 상황으로 로컬 LLM(`ShopResponder`)이 일본어 점원 대사를 생성해 8 kHz PCMU로 회선에 송출하면 다시 STT와 번역 모듈을 거쳐 `/phone` 화면(HTTP + SSE)에 자막으로 표시된다.
+실제 공중전화망(Twilio/PSTN)이나 SIP/PBX 회선 연동은 추후 `PhoneSink`/수신 어댑터 구현으로 남아 있다.
 
 ## 실험 기록 보존
 

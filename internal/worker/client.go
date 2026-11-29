@@ -41,6 +41,12 @@ type Model struct {
 	Profile         string `json:"profile"`
 	TranslationOnly bool   `json:"translation_only"`
 }
+
+// ShopTurn은 테스트용 모의 매장 직원 역할극에서 로컬 LLM에 넘기는 대화 이력의 한 턴이다.
+type ShopTurn struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
 type Client struct {
 	HTTP                          *http.Client
 	LLMURL, SpeechURL, ControlURL string
@@ -171,6 +177,71 @@ func (c *Client) Translate(ctx context.Context, input interpreter.TranslationInp
 		return interpreter.Result{}, errors.New("Invalid translation source")
 	}
 	return c.infer(ctx, input, prompt, 256, expected, false, Prompts.TranslationVersion)
+}
+
+// ShopReply는 통역기 바깥의 모의 매장 직원 테스트에서만 호출한다.
+// 활성 로컬 범용 LLM에 매장 상황 프롬프트와 지금까지의 일본어 대화를 넘겨 다음 매장 직원 대사를 생성한다.
+func (c *Client) ShopReply(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error) {
+	if strings.TrimSpace(systemPrompt) == "" {
+		return "", errors.New("Missing mock shop prompt")
+	}
+	value, err := c.llm.do(ctx, func(ctx context.Context) (any, error) {
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		model, err := c.Model(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if model.TranslationOnly {
+			return nil, errors.New("Selected model supports translation only")
+		}
+		messages := make([]map[string]string, 0, len(history)+1)
+		messages = append(messages, map[string]string{"role": "system", "content": systemPrompt})
+		for _, turn := range history {
+			if (turn.Role != "user" && turn.Role != "assistant") || strings.TrimSpace(turn.Content) == "" {
+				continue
+			}
+			messages = append(messages, map[string]string{"role": turn.Role, "content": turn.Content})
+		}
+		body := map[string]any{
+			"model":                "default_model",
+			"stream":               false,
+			"temperature":          0.3,
+			"max_tokens":           160,
+			"chat_template_kwargs": map[string]bool{"enable_thinking": false},
+			"messages":             messages,
+		}
+		data, err := marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		var response struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err = c.request(ctx, "POST", c.LLMURL+"/v1/chat/completions", data, map[string]string{"Content-Type": "application/json"}, &response); err != nil {
+			return nil, err
+		}
+		if len(response.Choices) != 1 {
+			return nil, errors.New("Missing mock shop response")
+		}
+		reply := strings.TrimSpace(response.Choices[0].Message.Content)
+		if reply == "" || len(reply) > 4000 {
+			return nil, errors.New("Invalid mock shop response")
+		}
+		after, err := c.Model(ctx)
+		if err != nil || after.Profile != model.Profile {
+			return nil, errors.New("Model changed during mock shop reply")
+		}
+		return reply, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return value.(string), nil
 }
 func NativePrompt(text, source, target string) string {
 	names := map[string][2]string{"ja-JP": {"Japanese", "ja"}, "ko-KR": {"Korean", "ko"}}

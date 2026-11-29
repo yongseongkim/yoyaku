@@ -231,3 +231,38 @@ func TestInferenceQueueSerialBoundedAndCancelledPendingSkipped(t *testing.T) {
 		t.Fatal("cancelled pending work reached model")
 	}
 }
+
+func TestShopReplyUsesLocalGeneralLLMAndRejectsTranslationOnly(t *testing.T) {
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			modelReply(w, "gemma")
+			return
+		}
+		var body struct {
+			Messages []struct{ Role, Content string }
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) != 3 || body.Messages[0].Role != "system" || body.Messages[1].Role != "assistant" || body.Messages[2].Role != "user" {
+			t.Errorf("unexpected mock shop messages: %+v", body.Messages)
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"かしこまりました。何時をご希望でしょうか。"},"finish_reason":"stop"}]}`)
+	})
+	reply, err := c.ShopReply(t.Context(), "日本の居酒屋スタッフです。", []ShopTurn{
+		{Role: "assistant", Content: "はい、居酒屋さくらです。"},
+		{Role: "user", Content: "2名で予約したいのですが。"},
+	})
+	if err != nil || reply != "かしこまりました。何時をご希望でしょうか。" {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+
+	trOnly := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			modelReply(w, "translate")
+			return
+		}
+		t.Error("translation-only model should not be called for ShopReply")
+	})
+	if _, err := trOnly.ShopReply(t.Context(), "system", []ShopTurn{{Role: "user", Content: "予約"}}); err == nil {
+		t.Fatal("translation-only model accepted for ShopReply")
+	}
+}

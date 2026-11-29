@@ -13,13 +13,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 	"unsafe"
 
 	"yoyaku/internal/interpreter"
@@ -89,44 +87,25 @@ func (r *Recognizer) Transcribe(ctx context.Context, audio []float32, language, 
 	}
 	var text strings.Builder
 	words := []interpreter.Word{}
+	audioSec := float64(len(audio)) / 16000
 	for s := C.int(0); s < C.yoyaku_segments(r.api); s++ {
 		segment := C.GoString(C.yoyaku_segment_text(r.api, s))
 		text.WriteString(segment)
-		segmentWords := []interpreter.Word{}
-		pending := ""
 		start := float64(C.yoyaku_segment_start(r.api, s)) / 100
 		end := float64(C.yoyaku_segment_end(r.api, s)) / 100
+		tokens := make([]tokenPiece, 0, int(C.yoyaku_tokens(r.api, s)))
 		for t := C.int(0); t < C.yoyaku_tokens(r.api, s); t++ {
 			token := C.yoyaku_token_data(r.api, s, t)
 			if int(token.id) >= int(C.yoyaku_eot(r.api)) {
 				continue
 			}
-			part := C.GoString(C.yoyaku_token_text(r.api, s, t))
-			if pending == "" && token.t0 >= 0 {
-				start = float64(token.t0) / 100
-			}
-			pending += part
-			if !utf8.ValidString(pending) {
-				continue
-			}
-			tokenEnd := float64(token.t1) / 100
-			if tokenEnd <= 0 && len(segmentWords) > 0 {
-				segmentWords[len(segmentWords)-1].Word += pending
-				pending = ""
-				continue
-			}
-			if strings.TrimSpace(pending) != "" && tokenEnd > 0 {
-				segmentWords = append(segmentWords, interpreter.Word{Word: pending, Start: math.Max(0, start), End: math.Min(float64(len(audio))/16000, tokenEnd)})
-			}
-			pending = ""
+			tokens = append(tokens, tokenPiece{
+				text: C.GoString(C.yoyaku_token_text(r.api, s, t)),
+				t0:   int64(token.t0),
+				t1:   int64(token.t1),
+			})
 		}
-		if pending != "" && utf8.ValidString(pending) && len(segmentWords) > 0 {
-			segmentWords[len(segmentWords)-1].Word += pending
-		}
-		if len(segmentWords) == 0 && strings.TrimSpace(segment) != "" && end > 0 {
-			segmentWords = append(segmentWords, interpreter.Word{Word: segment, Start: float64(C.yoyaku_segment_start(r.api, s)) / 100, End: math.Min(end, float64(len(audio))/16000)})
-		}
-		words = append(words, segmentWords...)
+		words = append(words, assembleSegmentWords(segment, start, end, audioSec, tokens)...)
 	}
 	result = interpreter.Recognition{Text: strings.TrimSpace(text.String()), Words: words, Language: language, LatencyMS: float64(time.Since(started).Microseconds()) / 1000, DurationMS: float64(len(audio)) / 16, PromptVersion: "reservation-asr-v2-native", Model: "whisper.cpp-small"}
 	if result.Text == "" {

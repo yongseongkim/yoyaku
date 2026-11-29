@@ -9,8 +9,24 @@ import (
 // Normalize는 녹음 파일을 브라우저가 보내는 것과 같은 16 kHz 모노 PCM16 WAV로 변환한다.
 // 파일에는 부가 RIFF 청크가 있을 수 있어 샘플의 시작 위치를 헤더 길이로 단정하지 않는다.
 func Normalize(wav []byte) ([]byte, error) {
-	bad := errors.New("Use a PCM16 mono WAV up to 20 seconds")
-	if len(wav) < 44 || len(wav) > 4*1024*1024 || string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
+	if len(wav) > 4*1024*1024 {
+		return nil, errors.New("Use a PCM16 mono WAV up to 20 seconds")
+	}
+	out, err := Decode16k(wav, 20)
+	if err != nil {
+		return nil, errors.New("Use a PCM16 mono WAV up to 20 seconds")
+	}
+	return Encode(out), nil
+}
+
+// Decode16k는 PCM16 모노 WAV를 읽어 maxSeconds 이하 길이의 16 kHz float32 샘플로 변환한다.
+func Decode16k(wav []byte, maxSeconds int) ([]float32, error) {
+	bad := errors.New("Use a valid PCM16 mono WAV")
+	if maxSeconds < 1 || maxSeconds > 300 {
+		maxSeconds = 20
+	}
+	maxBytes := 44 + 96000*2*maxSeconds + 65536
+	if len(wav) < 44 || len(wav) > maxBytes || string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
 		return nil, bad
 	}
 	var samples []byte
@@ -32,7 +48,7 @@ func Normalize(wav []byte) ([]byte, error) {
 		}
 		offset = start + n + n%2
 	}
-	if rate < 8000 || rate > 96000 || len(samples)%2 != 0 || len(samples)/2 < rate*3/10 || len(samples)/2 > rate*20 {
+	if rate < 8000 || rate > 96000 || len(samples)%2 != 0 || len(samples)/2 < rate*3/10 || len(samples)/2 > rate*maxSeconds {
 		return nil, bad
 	}
 	count := len(samples) / 2 * 16000 / rate
@@ -49,7 +65,7 @@ func Normalize(wav []byte) ([]byte, error) {
 		b := int16(binary.LittleEndian.Uint16(samples[next*2:]))
 		out[i] = float32(float64(a)*(1-fraction)+float64(b)*fraction) / 32768
 	}
-	return Encode(out), nil
+	return out, nil
 }
 func Encode(samples []float32) []byte {
 	wav := make([]byte, 44+len(samples)*2)
