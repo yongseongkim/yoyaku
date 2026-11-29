@@ -220,7 +220,7 @@ func (b *StreamBuffer) Consume(windowID string, throughSamples int) *AudioWindow
 	return b.pump()
 }
 
-// Discard는 미소비 윈도우를 비우고 다음 윈도우 번호로 넘어간다.
+// Discard는 아직 덜어내지 않은 윈도우를 비우고 다음 윈도우 번호로 넘어간다.
 // interpreter.Session은 닫힌 윈도우 번호를 재사용할 수 없어 번호를 올려야 한다.
 func (b *StreamBuffer) Discard(windowID string) {
 	if windowID != "" && windowID != b.WindowID() {

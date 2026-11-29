@@ -60,9 +60,9 @@ type BridgeOptions struct {
 	// SilenceTick은 전화에서 패킷이 멈춘 무음 구간을 보충하는 주기다.
 	// 0이면 기본값 100 ms, 음수면 자동 타이머를 끄고 TickPhoneSilence로 직접 제어한다.
 	SilenceTick time.Duration
-	// MarkTimeout은 전화 쪽 mark 확인을 기다리는 최대 시간이다. 0이면 30초를 쓴다.
+	// MarkTimeout은 전화 쪽 mark 확인을 기다리는 최대 시간이다. 0 이하이면 30초를 쓴다.
 	MarkTimeout time.Duration
-	// STTTimeout은 전화 모듈의 음성 인식 1회 기한이다. 0이면 15초를 쓴다.
+	// STTTimeout은 전화 모듈의 음성 인식 1회 기한이다. 0 이하이면 15초를 쓴다.
 	STTTimeout time.Duration
 	// OnPhoneDelivered는 사용자 일본어 음성이 전화 재생(mark 확인)까지 완료됐을 때 호출된다.
 	OnPhoneDelivered func(japaneseText string)

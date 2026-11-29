@@ -25,7 +25,7 @@ type LocalPhone struct {
 }
 
 type LocalPhoneOptions struct {
-	// FramePace는 인바운드 160바이트(20 ms) 프레임 공급 간격이다. 0이면 실제 전화와 같은 20 ms를 쓴다.
+	// FramePace는 인바운드 160바이트(20 ms) 프레임 공급 간격이다. 0이면 실제 전화와 같은 20 ms를 쓰고, 음수면 대기 없이 즉시 전달한다.
 	FramePace time.Duration
 	// OutboundPlaybackScale은 송출 오디오 재생 대기 배율용 예약 필드다. 현재 SendPCMU는 실시간(8,000 바이트/초)으로 고정해 계산한다.
 	OutboundPlaybackScale float64
