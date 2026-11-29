@@ -169,10 +169,13 @@ func TestPinnedCatalog(t *testing.T) {
 	if c.Default != "gemma26b" {
 		t.Fatal("Unexpected default profile")
 	}
-	for _, id := range []string{"2b", "4b", "qwen9b", "qwen27b", "gemmae4b", "gemma12b", "gemma26b", "tinyayawater", "translate12b", "kimivl", "kimi48b", "lfm8b", "hymt18b", "hymt7b"} {
+	for _, id := range []string{"gemmae4b", "gemma12b", "gemma26b"} {
 		if _, ok := c.Profiles[id]; !ok {
 			t.Fatalf("Missing switchable profile %s", id)
 		}
+	}
+	if len(c.Profiles) != 3 {
+		t.Fatalf("Unexpected profile count: %d", len(c.Profiles))
 	}
 	for _, p := range c.Profiles {
 		p.File = "../escape"

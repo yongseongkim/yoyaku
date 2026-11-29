@@ -98,25 +98,18 @@ Whisper는 녹음이 쌓일 때마다 같은 구간을 다시 받아쓴다.
 
 ## 전화 모의 환경
 
-`phone-demo`는 통역기와 독립된 Go 프로세스에서 연습 화면(3000)과 모의 Twilio 서버(3001)를 실행한다.
-Basic 인증을 쓰는 REST 요청, 서명된 웹훅, TwiML, Media Streams의 `start/media/mark/clear/stop` 메시지를 처리한다.
-모의 음성은 8 kHz PCMU 프레임을 20 ms씩 보내고, 점원 대사는 별도 제어 채널에서 텍스트로 전달한다.
-실제 전화망에서 RTP 패킷이 제시간에 도착하는지, 전화 음질에서도 통역이 되는지는 별도 연결이 필요하다.
-
-통화를 먼저 끊었으면 연결 이벤트가 늦게 도착해도 종료 상태를 유지한다.
-재생을 취소한 답변은 `clear` 확인이 와도 전달 완료로 기록하지 않는다.
-같은 통화 생성 요청을 다시 받으면 프로세스에 보관한 성공 또는 실패 기록을 돌려줘 중복 발신을 막는다.
-날짜·시간·인원·이름·가격·취소 조건이 바뀌면 점원 확인과 사용자 승인을 다시 받아야 한다.
-이 모드(`phone-demo`)에서는 미리 준비한 문구로 대화한다.
-전화 오디오 입출력과 번역 모듈의 연결은 별도 패키지 `internal/phonebridge`가 맡는다.
+전화 오디오 입출력과 번역 모듈의 연결은 패키지 `internal/phonebridge`가 맡는다.
 `phonebridge`는 한 Go 프로세스 안에서 WebSocket 없이 동작한다.
 전화 모듈이 소리와 텍스트 사이의 변환(`Transcriber` 음성 인식, `Synthesizer` 일본어 음성 합성 → 8 kHz PCMU)을 전담한다.
 번역 모듈(`Translator.Observe`)에는 텍스트와 단어 끝 시각 스트림만 전달해 번역 시점 판단(R/W)·확정·번역 출력을 분리한다.
+인바운드·아웃바운드 모의 전화 회선(`LocalPhone`)은 8 kHz PCMU 프레임을 20 ms(160바이트)씩 주고받으며 `mark`와 `clear` 신호를 처리한다.
+재생을 취소한 답변은 `clear` 이후 늦은 `mark` 확인이 와도 전달 완료로 기록하지 않는다.
 전화 상대가 없는 로컬 테스트를 위해 통역기 바깥에 `MockShopPeer`를 둔다.
 `MockShopPeer`는 지정한 매장 상황을 바탕으로 로컬 LLM(`ShopResponder`)이 만든 일본어 대사를 8 kHz PCMU로 회선에 흘린다.
 회선에 들어온 음성은 다시 음성 인식과 번역 모듈을 거쳐 `/phone` 화면(HTTP + SSE)에 한국어 자막으로 표시된다.
 세션별 모듈 간 통신 기록(`module-comm.jsonl`)과 발화별·전체 트랙 WAV 녹음은 `.artifacts/phone-sessions/<call_id>/`에 저장하며 `/api/phone/history`로 조회한다.
 실제 공중전화망(Twilio/PSTN)이나 SIP/PBX 회선 어댑터는 아직 연결하지 않았으므로 `/api/phone/config`는 `real_phone_ready: false`를 돌려주고 UI의 테스트 모드를 ON으로 고정한다.
+추후 실제 전화망을 연결할 때는 `PhoneSink` 인터페이스와 인바운드 PCMU 수신부만 실제 어댑터로 교체한다.
 
 ## 실험 기록 보존
 

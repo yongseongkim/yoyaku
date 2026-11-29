@@ -58,7 +58,7 @@ func apiSetup(t *testing.T) *apiHarness {
 		case "/models":
 			_, _ = io.WriteString(w, `{"state":"ready","active":"gemma26b","models":[]}`)
 		case "/switch":
-			_, _ = io.WriteString(w, `{"state":"ready","active":"4b"}`)
+			_, _ = io.WriteString(w, `{"state":"ready","active":"gemmae4b"}`)
 		case "/transcribe":
 			h.recognized.Add(1)
 			_, _ = io.ReadAll(r.Body)
@@ -251,7 +251,7 @@ func TestLiveSocketRealHTTPAdaptersAndNoInheritedBodyDeadline(t *testing.T) {
 	if spoken["source_text"] != "네 명입니다." || spoken["text"] != "四人です。" || h.recognized.Load() != 2 {
 		t.Fatal(spoken)
 	}
-	if response := h.post(t, "/api/models/switch", map[string]string{"profile": "4b"}); response.StatusCode != 409 {
+	if response := h.post(t, "/api/models/switch", map[string]string{"profile": "gemmae4b"}); response.StatusCode != 409 {
 		t.Fatal("live switch accepted")
 	}
 	if response := h.post(t, "/api/translate", map[string]string{"track": "user", "text": "두 명입니다."}); response.StatusCode != 409 {
@@ -387,7 +387,7 @@ func TestPhoneBridgeSessionLockBlocksCompetingModes(t *testing.T) {
 	if resp := h.post(t, "/api/translate", map[string]string{"track": "user", "text": "두 명입니다."}); resp.StatusCode != 409 {
 		t.Fatalf("rehearsal translate accepted during phone bridge: %d", resp.StatusCode)
 	}
-	if resp := h.post(t, "/api/models/switch", map[string]string{"profile": "4b"}); resp.StatusCode != 409 {
+	if resp := h.post(t, "/api/models/switch", map[string]string{"profile": "gemmae4b"}); resp.StatusCode != 409 {
 		t.Fatalf("model switch accepted during phone bridge: %d", resp.StatusCode)
 	}
 	if resp := h.post(t, "/api/speak", map[string]string{"text": "四人です。", "source": "rehearsal"}); resp.StatusCode != 409 {
