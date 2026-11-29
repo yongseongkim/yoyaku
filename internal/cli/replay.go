@@ -49,7 +49,7 @@ type windowPayload struct {
 }
 
 // streamBuffer는 브라우저 public/continuous-audio.js의 ContinuousAudioBuffer 동작을 Go에서 재현한다.
-// 유성 구간 감지, 프리버퍼, 900 ms 간격 누적 전송, 무음 확인 상한, audio.consume 앞부분 소비를 동일하게 처리한다.
+// 유성 구간 감지, 프리버퍼, 900 ms 간격 누적 전송, 무음 확인 상한, audio.consume 시 앞부분 덜어내기를 같은 규칙으로 수행한다.
 type streamBuffer struct {
 	track         string
 	intervalMS    float64
@@ -358,7 +358,6 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 		return nil
 	}
 
-	// 첫 메시지는 반드시 ready여야 한다.
 	_, readyRaw, err := conn.Read(ctx)
 	if err != nil {
 		return err
@@ -542,7 +541,7 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 		}
 	}
 
-	// 남은 확정·번역 이벤트가 도착할 때까지 잠시 기다린다.
+	// 마지막 프레임 전송 뒤 비동기로 도착하는 확정·번역 이벤트를 놓치지 않도록 잠시 기다린다.
 	settle := cfg.SettleWait
 	if settle <= 0 {
 		settle = 2500 * time.Millisecond

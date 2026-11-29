@@ -147,7 +147,7 @@ func TestBridgeRunsSTTInPhoneModuleAndHandlesStopClear(t *testing.T) {
 	phoneSink := newMockPhoneSink()
 	bridge.AttachPhone(phoneSink)
 
-	// 1) 전화 인바운드(8 kHz PCMU) -> 통화 모듈 STT -> 번역 모듈(Observe) -> 확정 한국어 자막
+	// 1) 전화 인바운드(8 kHz PCMU) -> 전화 모듈 STT -> 번역 모듈(Observe) -> 확정 한국어 자막
 	pcmuIn, err := pcm.WAVToPCMU8k(toneWAV(1.0))
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +171,7 @@ func TestBridgeRunsSTTInPhoneModuleAndHandlesStopClear(t *testing.T) {
 		t.Fatalf("unexpected shop caption=%#v sttCalls=%d", caption, sttCalls.Load())
 	}
 
-	// 2) 사용자 한국어 입력 -> 통화 모듈 STT -> 번역 모듈 -> 일본어 TTS -> 전화 송출 후 중단(clear)
+	// 2) 사용자 한국어 입력 -> 전화 모듈 STT -> 번역 모듈 -> 일본어 TTS -> 전화 송출 후 중단(clear)
 	userWAV := toneWAV(1.0)
 	if err := bridge.SendUserAudio(interpreter.Audio{Track: "user", WindowID: "user-1", Sequence: 1, Samples: 16000, QuietMS: 900}, userWAV); err != nil {
 		t.Fatal(err)
@@ -216,7 +216,7 @@ func TestIncrementalStreamSpeaksOnceToPhoneAndMockShopReplies(t *testing.T) {
 	defer cancel()
 
 	// "2명으로" -> "2명으로 예약하려고" -> "2명으로 예약하려고 하는데요." 스트림에서
-	// 전화 송출과 모의 매장 응답이 각각 딱 1번만 일어나고, 모의 매장의 일본어 8 kHz 응답이 한국어 자막으로 돌아와야 한다.
+	// 전화 송출과 모의 매장 응답이 각각 한 번만 일어나야 한다.
 	var clock atomic.Int64
 	var shopCalls atomic.Int64
 	var userStep atomic.Int64
@@ -318,9 +318,8 @@ func TestIncrementalStreamSpeaksOnceToPhoneAndMockShopReplies(t *testing.T) {
 		t.Fatal("mock shop did not reply")
 	}
 
-	// 모의 매장이 보낸 8 kHz PCMU 응답이 다시 STT -> 번역 모듈 -> 한국어 자막으로 도착해야 한다.
-	// LocalPhone이 20 ms 프레임(0.2초 = 10프레임)을 흘릴 수 있도록 짧게 대기하고, 1초 분량으로 충분하지 않다면 무음 틱으로 마감한다.
-	// 여기서는 합성기를 1.0초로 쓰지 않고 테스트용 1.0초 인바운드를 보장하기 위해 추가 프레임을 확인한다.
+	// 누적 6회 입력 동안 전화 전달(mark)과 모의 매장 호출이 각각 1회만 일어났는지 확인한다.
+	// 모의 매장 응답이 다시 한국어 자막으로 돌아오는 왕복은 TestServerSingleNodeHTTPAndSSEWithMockShopEndToEnd에서 검증한다.
 	if bridge.Stats().MarksCompleted != 1 || shopCalls.Load() != 1 {
 		t.Fatalf("expected exactly 1 phone delivery and 1 shop reply, got marks=%d shopCalls=%d", bridge.Stats().MarksCompleted, shopCalls.Load())
 	}
@@ -447,7 +446,7 @@ func TestServerSingleNodeHTTPAndSSEWithMockShopEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected greeting caption: %#v", greeting)
 	}
 
-	// 3) 사용자 한국어 마이크 WAV 전송 -> 일본어 송출 완료 -> 로컬 LLM 모의 매장이 20시 제안으로 응답 -> 다시 한국어 자막 도착!
+	// 3) 사용자 한국어 마이크 WAV 전송 -> 일본어 송출 완료 -> 로컬 LLM 모의 매장의 20시 제안 -> 다시 한국어 자막 도착 확인
 	userWAV := toneWAV(1.0)
 	postMic := func(seq string) {
 		req, _ := http.NewRequest("POST", httpSrv.URL+"/api/phone/calls/"+callID+"/audio", bytes.NewReader(userWAV))

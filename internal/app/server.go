@@ -122,7 +122,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, max int64, value any) erro
 	}
 	return json.Unmarshal(data, value)
 }
-// MountPhone은 단일 노드 전화 오디오 브리지 핸들러(/phone, /phone.js, /api/phone/*)를 연결한다.
+// MountPhone은 단일 노드 전화 브리지 핸들러(/phone, /phone.js, /phone.css, /api/phone/*)를 연결한다.
 func (s *Server) MountPhone(handler http.Handler) {
 	s.mu.Lock()
 	s.phoneHandler = handler

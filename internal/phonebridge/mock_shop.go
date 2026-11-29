@@ -23,14 +23,12 @@ type ShopResponder interface {
 	Reply(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error)
 }
 
-// ShopResponderFunc는 함수를 ShopResponder 인터페이스로 감싼다.
 type ShopResponderFunc func(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error)
 
 func (f ShopResponderFunc) Reply(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error) {
 	return f(ctx, systemPrompt, history)
 }
 
-// ShopScenario는 모의 매장 직원(로컬 LLM)에게 미리 부여할 매장 상황 프리셋이다.
 type ShopScenario struct {
 	ID          string `json:"id"`
 	Title       string `json:"title"`
@@ -117,7 +115,6 @@ type MockShopPeer struct {
 	wg      sync.WaitGroup
 }
 
-// SetRecorder는 모의 매장 직원의 LLM 요청·응답 및 8 kHz PCMU 송출을 세션 파일 로그에 기록하도록 연결한다.
 func (p *MockShopPeer) SetRecorder(rec *SessionRecorder) {
 	p.mu.Lock()
 	p.recorder = rec
@@ -131,7 +128,6 @@ func (p *MockShopPeer) getRecorder() *SessionRecorder {
 	return rec
 }
 
-// NewMockShopPeer는 지정한 매장 상황 프리셋/사용자 설명으로 로컬 LLM 가상 매장 직원을 시작한다.
 func NewMockShopPeer(parent context.Context, scenarioID, customSituation string, responder ShopResponder, synth Synthesizer, line *LocalPhone, emit func(interpreter.Event)) *MockShopPeer {
 	ctx, cancel := context.WithCancel(parent)
 	preset := findShopScenario(scenarioID)
@@ -356,7 +352,6 @@ func (p *MockShopPeer) speakToPhone(japaneseText, kind string) {
 	p.notify(ev)
 }
 
-// Close는 모의 매장 직원 루프를 중단하고 종료를 기다린다.
 func (p *MockShopPeer) Close() {
 	p.mu.Lock()
 	if p.closed {

@@ -24,15 +24,13 @@ type LocalPhone struct {
 	wg        sync.WaitGroup
 }
 
-// LocalPhoneOptions는 단일 노드 전화 회선 시뮬레이터의 타이밍을 설정한다.
 type LocalPhoneOptions struct {
 	// FramePace는 인바운드 160바이트(20 ms) 프레임 공급 간격이다. 0이면 실제 전화와 같은 20 ms를 쓴다.
 	FramePace time.Duration
-	// OutboundPlaybackScale은 송출 오디오 재생 대기 시간 배율이다. 0이면 1.0(실시간)을 쓴다.
+	// OutboundPlaybackScale은 송출 오디오 재생 대기 배율용 예약 필드다. 현재 SendPCMU는 실시간(8,000 바이트/초)으로 고정해 계산한다.
 	OutboundPlaybackScale float64
 }
 
-// NewLocalPhone은 단일 노드 전화선 인스턴스를 만들고 인바운드 20 ms 송출 루프를 시작한다.
 func NewLocalPhone(parent context.Context, onInbound func([]byte) error, onMark func(string), opts LocalPhoneOptions) *LocalPhone {
 	ctx, cancel := context.WithCancel(parent)
 	pace := opts.FramePace
@@ -148,7 +146,6 @@ func (p *LocalPhone) SendClear() error {
 	return nil
 }
 
-// Close는 전화선을 닫고 모든 타이머와 인바운드 루프를 정리한다.
 func (p *LocalPhone) Close() {
 	p.mu.Lock()
 	if p.closed {

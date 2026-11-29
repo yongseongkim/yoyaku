@@ -20,14 +20,13 @@ import (
 	"yoyaku/internal/pcm"
 )
 
-// ServerConfig는 단일 노드 전화 오디오 브리지 HTTP/SSE 서버의 의존성을 정의한다.
 type ServerConfig struct {
 	Root string
 	// AcquireLive는 웹 앱의 단일 실시간 통역 잠금을 얻고 활성 모델 ID를 반환한다.
 	AcquireLive func(ctx context.Context) (release func(), model string, err error)
 	// NewTranslator는 순수 텍스트 스트림 번역 모듈(Translator 인터페이스)을 생성한다.
 	NewTranslator func(ctx context.Context, model string) (Translator, error)
-	// Transcriber는 통화 모듈에서 소리(16 kHz WAV)를 텍스트+타임스탬프로 변환한다.
+	// Transcriber는 전화 모듈에서 소리(16 kHz WAV)를 텍스트+타임스탬프로 변환한다.
 	Transcriber Transcriber
 	// Synthesizer는 번역 출력과 모의 매장 대사를 일본어 음성으로 합성한다.
 	Synthesizer Synthesizer
@@ -86,7 +85,6 @@ type Server struct {
 	closed bool
 }
 
-// NewServer는 단일 노드 전화 브리지 HTTP/SSE 서버를 생성한다.
 func NewServer(parent context.Context, cfg ServerConfig) *Server {
 	ctx, cancel := context.WithCancel(parent)
 	logDir := cfg.LogDir
@@ -875,7 +873,6 @@ func (s *Server) handleHistoryRoute(w http.ResponseWriter, r *http.Request, tail
 	writeError(w, 404, "요청을 찾을 수 없습니다.")
 }
 
-// Close는 진행 중인 전화 브리지 세션을 모두 종료한다.
 func (s *Server) Close() {
 	s.mu.Lock()
 	s.closed = true

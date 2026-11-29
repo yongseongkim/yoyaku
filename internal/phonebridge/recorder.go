@@ -88,7 +88,6 @@ type SessionMeta struct {
 	AudioFiles      []AudioClip        `json:"audio_files,omitempty"`
 }
 
-// SessionDetail은 히스토리 상세 조회 시 반환하는 메타데이터와 모듈 통신 로그 전체다.
 type SessionDetail struct {
 	Meta SessionMeta    `json:"meta"`
 	Logs []CommLogEntry `json:"logs"`
@@ -128,7 +127,6 @@ type SessionRecorder struct {
 	finalized bool
 }
 
-// NewSessionRecorder는 지정한 logDir 아래에 세션 디렉터리를 만들고 JSONL 파일 로그를 연다.
 func NewSessionRecorder(logDir, root string, meta SessionMeta, onEvent func(interpreter.Event)) (*SessionRecorder, error) {
 	if logDir == "" {
 		return nil, errors.New("log directory is empty")
@@ -179,7 +177,7 @@ func NewSessionRecorder(logDir, root string, meta SessionMeta, onEvent func(inte
 	return rec, nil
 }
 
-// LogPath는 세션의 module-comm.jsonl 경로(표시용 상대 경로 우선)를 돌려준다.
+// LogPath는 프로젝트 루트 기준 상대 경로를 우선 돌려주고, 루트 밖이면 절대 경로를 돌려준다.
 func (r *SessionRecorder) LogPath() string {
 	if r == nil {
 		return ""
@@ -256,7 +254,7 @@ func (r *SessionRecorder) AppendUserWindowWAV(windowID string, wav []byte) {
 	}
 }
 
-// ConsumeUserWindow는 앞부분이 확정·소비된 사용자 윈도우의 임시 추적 상태를 정리한다.
+// ConsumeUserWindow는 앞부분이 덜어진 윈도우가 새 번호로 넘어갈 때 이전 누적 길이가 섞이지 않도록 추적 상태를 지운다.
 func (r *SessionRecorder) ConsumeUserWindow(windowID string) {
 	if r == nil || windowID == "" {
 		return
@@ -293,7 +291,6 @@ func (r *SessionRecorder) TrackShopWindowWAV(windowID string, wav []byte) {
 	r.mu.Unlock()
 }
 
-// ConsumeShopWindow는 소비된 매장 윈도우의 임시 WAV를 정리한다.
 func (r *SessionRecorder) ConsumeShopWindow(windowID string) {
 	if r == nil || windowID == "" {
 		return
@@ -338,7 +335,6 @@ func (r *SessionRecorder) commitWindowSlice(kind, track, label, windowID, text s
 	return clip, true
 }
 
-// AppendPhoneOutboundPCMU는 전화선으로 송출하는 8 kHz PCMU 프레임을 전체 송출 녹음 버퍼에 누적한다.
 func (r *SessionRecorder) AppendPhoneOutboundPCMU(pcmu []byte) {
 	if r == nil || len(pcmu) == 0 {
 		return
@@ -352,7 +348,6 @@ func (r *SessionRecorder) AppendPhoneOutboundPCMU(pcmu []byte) {
 	appendFloatAsInt16(&r.phoneOutPCM, f, maxContinuousSamples)
 }
 
-// AppendPhoneInboundPCMU는 전화선에서 수신한 8 kHz PCMU 프레임을 전체 수신 녹음 버퍼에 누적한다.
 func (r *SessionRecorder) AppendPhoneInboundPCMU(pcmu []byte) {
 	if r == nil || len(pcmu) == 0 {
 		return
@@ -366,7 +361,7 @@ func (r *SessionRecorder) AppendPhoneInboundPCMU(pcmu []byte) {
 	appendFloatAsInt16(&r.phoneInPCM, f, maxContinuousSamples)
 }
 
-// SavePCMUClip은 8 kHz G.711 μ-law 바이트를 브라우저에서 바로 재생 가능한 16 kHz PCM16 WAV로 복원해 저장한다.
+// SavePCMUClip은 8 kHz G.711 μ-law 바이트를 브라우저 <audio>에서 바로 재생할 수 있도록 16 kHz PCM16 WAV로 복원해 저장한다.
 func (r *SessionRecorder) SavePCMUClip(kind, track, label, text, segmentID string, pcmu []byte) (AudioClip, error) {
 	if r == nil {
 		return AudioClip{}, errors.New("recorder is nil")
@@ -380,7 +375,6 @@ func (r *SessionRecorder) SavePCMUClip(kind, track, label, text, segmentID strin
 	return r.SaveClip(kind, track, label, text, segmentID, wav)
 }
 
-// SaveClip은 WAV 바이트를 세션 audio/ 디렉터리에 저장하고 색인(meta.json)을 갱신한다.
 func (r *SessionRecorder) SaveClip(kind, track, label, text, segmentID string, wav []byte) (AudioClip, error) {
 	if r == nil {
 		return AudioClip{}, errors.New("recorder is nil")
@@ -529,7 +523,6 @@ func (r *SessionRecorder) RecordTurnEvent(ev interpreter.Event) {
 	r.mu.Unlock()
 }
 
-// Snapshot은 현재 진행 중인 세션의 메타와 메모리 로그 사본을 반환한다.
 func (r *SessionRecorder) Snapshot(stats BridgeStats) (SessionMeta, []CommLogEntry) {
 	if r == nil {
 		return SessionMeta{}, nil
@@ -616,7 +609,6 @@ func (r *SessionRecorder) writeMetaLocked() {
 	}
 }
 
-// ListSessionHistory는 디스크에 저장된 모든 통화 세션 요약을 최신순으로 읽어온다.
 func ListSessionHistory(logDir string) ([]SessionMeta, error) {
 	if logDir == "" {
 		return nil, nil
@@ -657,7 +649,6 @@ func ListSessionHistory(logDir string) ([]SessionMeta, error) {
 	return list, nil
 }
 
-// LoadSessionDetail은 저장된 세션의 meta.json과 module-comm.jsonl 전체를 읽는다.
 func LoadSessionDetail(logDir, callID string) (SessionDetail, error) {
 	if logDir == "" || !isSafeSessionID(callID) {
 		return SessionDetail{}, os.ErrNotExist
@@ -693,7 +684,7 @@ func LoadSessionDetail(logDir, callID string) (SessionDetail, error) {
 	return SessionDetail{Meta: meta, Logs: logs}, nil
 }
 
-// SessionLogPath는 검증된 세션의 module-comm.jsonl 실제 파일 경로를 돌려준다.
+// SessionLogPath는 callID의 경로 우회 여부를 검사한 뒤 module-comm.jsonl 경로를 돌려준다.
 func SessionLogPath(logDir, callID string) (string, error) {
 	if logDir == "" || !isSafeSessionID(callID) {
 		return "", os.ErrNotExist
@@ -705,7 +696,7 @@ func SessionLogPath(logDir, callID string) (string, error) {
 	return p, nil
 }
 
-// SessionAudioPath는 검증된 세션의 녹음 WAV 파일 실제 경로를 돌려준다.
+// SessionAudioPath는 callID와 filename의 경로 우회 여부를 검사한 뒤 WAV 경로를 돌려준다.
 func SessionAudioPath(logDir, callID, filename string) (string, error) {
 	if logDir == "" || !isSafeSessionID(callID) || !isSafeAudioFilename(filename) {
 		return "", os.ErrNotExist

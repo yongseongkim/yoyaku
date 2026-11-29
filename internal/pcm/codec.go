@@ -13,13 +13,11 @@ type PCMUUpsampler struct {
 	hasLast bool
 }
 
-// Reset은 업샘플러의 이전 프레임 상태를 초기화한다.
 func (u *PCMUUpsampler) Reset() {
 	u.last = 0
 	u.hasLast = false
 }
 
-// Push는 8 kHz PCMU 바이트 조각을 16 kHz float32 샘플 슬라이스(입력 길이의 2배)로 변환한다.
 func (u *PCMUUpsampler) Push(pcmu []byte) []float32 {
 	if len(pcmu) == 0 {
 		return nil

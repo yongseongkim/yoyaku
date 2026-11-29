@@ -25,15 +25,12 @@ let config = { real_phone_ready: false };
 let stopSeq = 0;
 let busy = false;
 
-// 메인 대화 상태 (key = `${track}:${segmentId}`)
 let turnMap = new Map();
-// 실시간 디버깅 파일 로그 항목
 let debugLogs = [];
 let debugSeenSeq = new Set();
 let moduleCounts = Object.fromEntries(MODULES.map(m => [m.id, { in: 0, out: 0 }]));
 let moduleTimers = {};
 
-// 히스토리 상태
 let historySessions = [];
 let selectedHistoryId = null;
 let audioCtx = null;
@@ -126,7 +123,6 @@ function applyModeUI() {
   $('manual-tools-box').hidden = !testOn;
   $('phone-start').textContent = testOn ? '모의 매장 전화 시작' : '실제 가게 전화 걸기';
 
-  // 디버깅 ON/OFF에 따라 메인 워크스페이스 2단 분할 및 텔레메트리·파일 로그 경로 표시 전환
   $('phone-shell').classList.toggle('debug-open', debugOn);
   $('main-workspace').classList.toggle('debug-open', debugOn);
   $('main-debug-col').hidden = !debugOn;
@@ -264,9 +260,6 @@ async function loadConfig() {
   } catch {}
 }
 
-// =========================================================================
-// 메인 대화 UI (상대방 원어+번역 / 내 원어+번역 + 발화별 녹음 WAV)
-// =========================================================================
 function buildTurnElement(turn, callId) {
   const isShop = turn.track === 'shop';
   const article = document.createElement('article');
@@ -374,9 +367,6 @@ function attachAudioToTurn(turn, filename) {
   }
 }
 
-// =========================================================================
-// 실시간 디버깅 패널 (디버깅 ON 시 메인 옆에 표시)
-// =========================================================================
 function buildCommEntryElement(entry, callId) {
   const card = document.createElement('div');
   card.className = 'comm-entry';
@@ -525,9 +515,6 @@ function appendDebugLog(entry, livePulse = true) {
   }
 }
 
-// =========================================================================
-// TAB 2: 히스토리 (여태까지 통화 이력 · WAV 파형 · 대화 · 파일 로그)
-// =========================================================================
 async function drawWaveform(canvas, url, audioEl) {
   const ctx = canvas.getContext('2d');
   const dpr = window.devicePixelRatio || 1;
@@ -867,9 +854,6 @@ async function loadHistoryList(autoSelect = false) {
   } catch {}
 }
 
-// =========================================================================
-// SSE 실시간 이벤트 처리 & 통화 제어
-// =========================================================================
 function renderStats(info) {
   if (!info) return;
   const s = info.stats || {};
@@ -1181,12 +1165,11 @@ async function uploadWav(kind, input) {
   if (!res.ok) showError(data.error || 'WAV 오디오 주입에 실패했습니다.');
 }
 
-// 초기 디버깅 토글 상태 복원 (기본값 OFF: 깔끔한 메인 통화 화면)
+// 첫 방문에서는 대화 화면만 깔끔히 보이도록 디버깅 패널을 꺼 둔다.
 try {
   $('toggle-debug-mode').checked = localStorage.getItem(DEBUG_PREF_KEY) === '1';
 } catch {}
 
-// 이벤트 바인딩
 $('tab-btn-main').addEventListener('click', () => switchTab('main'));
 $('tab-btn-history').addEventListener('click', () => switchTab('history'));
 $('toggle-debug-mode').addEventListener('change', () => {

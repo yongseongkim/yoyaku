@@ -12,7 +12,7 @@ Yoyaku는 일본 가게에 예약하려는 한국어 사용자를 위해 점원�
 실제 가게 번호로 전화를 걸려면 전화망과 통역기를 연결해야 한다.
 SIP로 구내교환기(PBX)에 회선을 등록하는 방식은 아직 구현하지 않았다.
 
-`serve`는 웹 앱(3002), 음성 인식 서버(8092), 모델 관리자(8093)를 한 Go 프로세스에서 실행한다.
+`serve`는 웹 앱과 전화 통역 브리지(3002), 음성 인식 서버(8092), 모델 관리자(8093)를 한 Go 프로세스에서 실행한다.
 관리자는 llama.cpp를 자식 프로세스 하나로 띄우고, 앱은 그 모델 서버(8091)에 직접 판단과 번역을 요청한다.
 음성 인식은 Cgo로 연결한 whisper.cpp가, 일본어 음성 합성은 macOS의 Kyoko 음성이 맡는다.
 
@@ -70,7 +70,7 @@ Whisper는 녹음이 쌓일 때마다 같은 구간을 다시 받아쓴다.
 
 관리자는 새 모델이 지정된 이름으로 응답하는지 확인하고, 앱은 추론 전후에 모델 ID를 대조한다.
 응답 기한 초과, 프로세스의 비정상 종료, 설치 파일 불일치는 오류로 알린다.
-웹 화면에서 모델을 바꾸거나 문장 연습을 시작하려면 먼저 연속 통역을 종료해야 한다.
+웹 화면에서 모델을 바꾸거나 문장 연습을 시작하려면 먼저 진행 중인 연속 통역(`/live`)이나 전화 통역(`/phone`)을 종료해야 한다.
 기본 추론 설정은 슬롯 하나, 문맥 길이 8,192토큰, 호스트 캐시 128 MiB다. [모델 목록](models.json) · [메모리 실측](benchmark/resources.md)
 
 ## 예약 연습과 테스트
@@ -109,9 +109,14 @@ Basic 인증을 쓰는 REST 요청, 서명된 웹훅, TwiML, Media Streams의 `s
 날짜·시간·인원·이름·가격·취소 조건이 바뀌면 점원 확인과 사용자 승인을 다시 받아야 한다.
 이 모드(`phone-demo`)에서는 미리 준비한 문구로 대화한다.
 전화 오디오 입출력과 번역 모듈의 연결은 별도 패키지 `internal/phonebridge`가 맡는다.
-`phonebridge`는 한 노드(같은 Go 프로세스) 안에서 WebSocket 없이 전화 모듈이 소리↔텍스트(`Transcriber` STT, `Synthesizer` TTS → 8 kHz PCMU)를 전담하고, 번역 모듈(`Translator.Observe`)에는 텍스트와 단어 끝 시각 스트림만 전달해 번역 시점 판단(R/W)·확정·번역 출력을 분리한다.
-전화 상대가 없는 로컬 테스트를 위해 통역기 바깥에 `MockShopPeer`를 두어, 미리 지정한 매장 상황으로 로컬 LLM(`ShopResponder`)이 일본어 점원 대사를 생성해 8 kHz PCMU로 회선에 송출하면 다시 STT와 번역 모듈을 거쳐 `/phone` 화면(HTTP + SSE)에 자막으로 표시된다.
-실제 공중전화망(Twilio/PSTN)이나 SIP/PBX 회선 연동은 추후 `PhoneSink`/수신 어댑터 구현으로 남아 있다.
+`phonebridge`는 한 Go 프로세스 안에서 WebSocket 없이 동작한다.
+전화 모듈이 소리와 텍스트 사이의 변환(`Transcriber` 음성 인식, `Synthesizer` 일본어 음성 합성 → 8 kHz PCMU)을 전담한다.
+번역 모듈(`Translator.Observe`)에는 텍스트와 단어 끝 시각 스트림만 전달해 번역 시점 판단(R/W)·확정·번역 출력을 분리한다.
+전화 상대가 없는 로컬 테스트를 위해 통역기 바깥에 `MockShopPeer`를 둔다.
+`MockShopPeer`는 지정한 매장 상황을 바탕으로 로컬 LLM(`ShopResponder`)이 만든 일본어 대사를 8 kHz PCMU로 회선에 흘린다.
+회선에 들어온 음성은 다시 음성 인식과 번역 모듈을 거쳐 `/phone` 화면(HTTP + SSE)에 한국어 자막으로 표시된다.
+세션별 모듈 간 통신 기록(`module-comm.jsonl`)과 발화별·전체 트랙 WAV 녹음은 `.artifacts/phone-sessions/<call_id>/`에 저장하며 `/api/phone/history`로 조회한다.
+실제 공중전화망(Twilio/PSTN)이나 SIP/PBX 회선 어댑터는 아직 연결하지 않았으므로 `/api/phone/config`는 `real_phone_ready: false`를 돌려주고 UI의 테스트 모드를 ON으로 고정한다.
 
 ## 실험 기록 보존
 

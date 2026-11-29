@@ -24,12 +24,11 @@ type Translator interface {
 	Close()
 }
 
-// Transcriber는 통화 모듈에서 소리(16 kHz WAV)를 텍스트와 단어 타임스탬프로 변환하는 인터페이스다.
+// Transcriber는 전화 모듈에서 16 kHz WAV를 텍스트와 단어 타임스탬프로 변환하는 인터페이스다.
 type Transcriber interface {
 	Transcribe(ctx context.Context, wav []byte, language string, timestamps bool) (interpreter.Recognition, error)
 }
 
-// TranscriberFunc는 함수를 Transcriber 인터페이스로 감싼다.
 type TranscriberFunc func(ctx context.Context, wav []byte, language string, timestamps bool) (interpreter.Recognition, error)
 
 func (f TranscriberFunc) Transcribe(ctx context.Context, wav []byte, language string, timestamps bool) (interpreter.Recognition, error) {
@@ -41,7 +40,6 @@ type Synthesizer interface {
 	Synthesize(ctx context.Context, text string) ([]byte, error)
 }
 
-// SynthesizerFunc는 함수를 Synthesizer 인터페이스로 감싼다.
 type SynthesizerFunc func(ctx context.Context, text string) ([]byte, error)
 
 func (f SynthesizerFunc) Synthesize(ctx context.Context, text string) ([]byte, error) {
@@ -56,7 +54,6 @@ type PhoneSink interface {
 	SendClear() error
 }
 
-// BridgeOptions는 전화 오디오 브리지의 세부 동작 옵션을 설정한다.
 type BridgeOptions struct {
 	PhoneBuffer BufferOptions
 	UserBuffer  BufferOptions
@@ -65,7 +62,7 @@ type BridgeOptions struct {
 	SilenceTick time.Duration
 	// MarkTimeout은 전화 쪽 mark 확인을 기다리는 최대 시간이다. 0이면 30초를 쓴다.
 	MarkTimeout time.Duration
-	// STTTimeout은 통화 모듈의 음성 인식 1회 기한이다. 0이면 15초를 쓴다.
+	// STTTimeout은 전화 모듈의 음성 인식 1회 기한이다. 0이면 15초를 쓴다.
 	STTTimeout time.Duration
 	// OnPhoneDelivered는 사용자 일본어 음성이 전화 재생(mark 확인)까지 완료됐을 때 호출된다.
 	OnPhoneDelivered func(japaneseText string)
@@ -73,7 +70,6 @@ type BridgeOptions struct {
 	Recorder *SessionRecorder
 }
 
-// BridgeStats는 전화 오디오 브리지의 누적 송수신 지표다.
 type BridgeStats struct {
 	PhoneConnected    bool  `json:"phone_connected"`
 	InboundFrames     int64 `json:"inbound_frames"`
@@ -103,7 +99,7 @@ type pendingMark struct {
 	done       chan struct{}
 }
 
-// Bridge는 통화 모듈로서 다음 두 역할을 전담한다.
+// Bridge는 전화 모듈로서 다음 두 역할을 전담한다.
 //  1. 소리 → 텍스트: 전화선(8 kHz PCMU)과 사용자 마이크(16 kHz WAV)를 STT로 텍스트화해 번역 모듈(Translator.Observe)에 전달
 //  2. 텍스트 → 소리: 번역 모듈이 확정한 일본어 출력(tts.request)을 TTS → 8 kHz PCMU로 변환해 전화선(PhoneSink)에 송출
 type Bridge struct {
@@ -132,7 +128,6 @@ type Bridge struct {
 	wg                sync.WaitGroup
 }
 
-// NewBridge는 번역 모듈(Translator), 음성 인식기(Transcriber), 음성 합성기(Synthesizer)를 연결한 통화 브리지를 시작한다.
 func NewBridge(parent context.Context, translator Translator, transcriber Transcriber, synth Synthesizer, opts BridgeOptions) *Bridge {
 	ctx, cancel := context.WithCancel(parent)
 	if opts.SilenceTick == 0 {
@@ -168,16 +163,12 @@ func NewBridge(parent context.Context, translator Translator, transcriber Transc
 	return b
 }
 
-// Events는 UI나 테스트가 구독할 브리지 이벤트 스트림을 돌려준다.
 func (b *Bridge) Events() <-chan interpreter.Event { return b.events }
 
-// Done은 브리지가 종료되면 닫힌다.
 func (b *Bridge) Done() <-chan struct{} { return b.ctx.Done() }
 
-// DoneContext는 브리지 수명과 연동된 컨텍스트를 반환한다.
 func (b *Bridge) DoneContext() context.Context { return b.ctx }
 
-// Stats는 현재 전화 오디오 연결 상태와 누적 송수신 지표를 반환한다.
 func (b *Bridge) Stats() BridgeStats {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -202,7 +193,6 @@ func (b *Bridge) wakeSpeaker() {
 	}
 }
 
-// AttachPhone은 전화 오디오 송신 대상을 브리지에 연결한다.
 func (b *Bridge) AttachPhone(sink PhoneSink) {
 	b.mu.Lock()
 	b.phone = sink
@@ -213,7 +203,7 @@ func (b *Bridge) AttachPhone(sink PhoneSink) {
 	b.wakeSpeaker()
 }
 
-// DetachPhone은 전화 송신 대상을 분리하고 대기 중인 mark를 정리한다.
+// DetachPhone은 전화 송신 대상을 분리하고 대기 중인 mark 채널을 모두 닫아 송출 고루틴이 멈추지 않게 한다.
 func (b *Bridge) DetachPhone(sink PhoneSink) {
 	b.mu.Lock()
 	if sink != nil && b.phone != sink {
@@ -233,7 +223,7 @@ func (b *Bridge) DetachPhone(sink PhoneSink) {
 	b.emit(interpreter.Event{"type": "phone.detached", "phone_connected": false})
 }
 
-// ReceivePhonePCMU는 전화에서 들어온 8 kHz PCMU 바이트를 16 kHz로 복원해 통화 모듈 STT를 거쳐 번역 모듈(shop)로 보낸다.
+// ReceivePhonePCMU는 전화에서 들어온 8 kHz PCMU 바이트를 16 kHz로 복원해 전화 모듈 STT를 거쳐 번역 모듈(shop)로 보낸다.
 func (b *Bridge) ReceivePhonePCMU(rawPCMU []byte) error {
 	if len(rawPCMU) == 0 {
 		return nil
@@ -299,7 +289,7 @@ func (b *Bridge) TickPhoneSilence(ms int) error {
 	return nil
 }
 
-// SendUserAudio는 사용자 마이크가 만든 16 kHz WAV 윈도우를 통화 모듈 STT로 텍스트화한 뒤 번역 모듈(user)로 전달한다.
+// SendUserAudio는 사용자 마이크가 만든 16 kHz WAV 윈도우를 전화 모듈 STT로 텍스트화한 뒤 번역 모듈(user)로 전달한다.
 func (b *Bridge) SendUserAudio(meta interpreter.Audio, wav []byte) error {
 	if meta.Track != "user" {
 		return errors.New("user audio must use track=user")
@@ -312,7 +302,8 @@ func (b *Bridge) ObserveText(meta interpreter.Audio, rec interpreter.Recognition
 	return b.translator.Observe(meta, rec)
 }
 
-// transcribeAndObserve는 통화 모듈에서 STT(소리 → 텍스트)를 실행하고 그 텍스트 스트림을 번역 모듈(Translator.Observe)로 넘긴다.
+// transcribeAndObserve는 같은 트랙의 STT가 이미 진행 중이면 busy로 돌려보내 동시 인식을 막고,
+// 인식이 끝나면 텍스트와 단어 시각만 번역 모듈(Translator.Observe)로 넘긴다.
 func (b *Bridge) transcribeAndObserve(meta interpreter.Audio, wav []byte) error {
 	if meta.Track != "user" && meta.Track != "shop" {
 		return errors.New("invalid audio track")
@@ -520,7 +511,7 @@ func (b *Bridge) StopOutput(commandID string) error {
 	return b.translator.StopOutput(commandID)
 }
 
-// HandlePhoneMark는 전화 쪽에서 돌아온 mark 확인을 처리한다.
+// HandlePhoneMark는 전화 회선에서 재생 완료(mark)를 받으면 대기 중인 송출을 완료로 알린다.
 // 중단(clear)으로 취소된 세대의 mark는 무시해 전달 완료로 오인하지 않는다.
 func (b *Bridge) HandlePhoneMark(name string) {
 	if name == "" {
@@ -567,7 +558,7 @@ func (b *Bridge) HandlePhoneMark(name string) {
 	}
 }
 
-// Close는 브리지와 연결된 번역 세션을 정리하고 모든 백그라운드 고루틴이 끝날 때까지 기다린다.
+// Close는 연결된 번역 세션까지 닫고 백그라운드 고루틴 종료를 기다린다.
 func (b *Bridge) Close() {
 	b.mu.Lock()
 	if b.closed {

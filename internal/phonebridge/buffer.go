@@ -1,5 +1,5 @@
-// phonebridge 패키지는 전화망(Twilio Media Streams 8 kHz PCMU) 오디오 입출력과
-// 통역 모듈(Translator 인터페이스) 사이를 하나의 브리지로 연결한다.
+// phonebridge 패키지는 한 Go 프로세스 안에서 WebSocket 없이
+// 전화 모듈(STT·TTS·8 kHz PCMU 회선)과 번역 모듈(Translator 인터페이스)을 연결한다.
 package phonebridge
 
 import (
@@ -11,14 +11,14 @@ import (
 	"yoyaku/internal/pcm"
 )
 
-// AudioWindow는 통역 모듈에 전달할 16 kHz 모노 PCM16 WAV 누적 구간이다.
+// AudioWindow는 전화 모듈 STT에 넘길 16 kHz 모노 PCM16 WAV 누적 구간이다.
 type AudioWindow struct {
 	Meta  interpreter.Audio
 	WAV   []byte
 	Quiet bool
 }
 
-// BufferOptions는 연속 오디오 누적 버퍼의 동작 임계값을 정의한다.
+// BufferOptions는 연속 오디오 누적 버퍼의 임계값이다. 0 이하 필드는 continuous-audio.js와 같은 기본값을 쓴다.
 type BufferOptions struct {
 	VADThreshold float64
 	IntervalMS   int
@@ -39,7 +39,7 @@ func (o BufferOptions) defaults() BufferOptions {
 }
 
 // StreamBuffer는 16 kHz float32 오디오 프레임을 누적해 브라우저 continuous-audio.js와 같은 규칙으로
-// 통역 모듈이 요구하는 0.9~20초 WAV 윈도우를 만들고, audio.consume 시 앞부분만 덜어낸다.
+// 0.9~20초 WAV 윈도우를 만들고, audio.consume을 받으면 확정된 앞부분만 덜어낸다.
 type StreamBuffer struct {
 	track         string
 	opts          BufferOptions
@@ -59,7 +59,6 @@ type StreamBuffer struct {
 	closed        bool
 }
 
-// NewStreamBuffer는 지정한 트랙("shop" 또는 "user")용 누적 오디오 버퍼를 만든다.
 func NewStreamBuffer(track string, opts BufferOptions) *StreamBuffer {
 	return &StreamBuffer{
 		track:      track,
@@ -170,7 +169,7 @@ func (b *StreamBuffer) pump() *AudioWindow {
 	return w
 }
 
-// Ack는 통역 모듈의 audio.processed 응답을 반영하고 다음 전송 가능 윈도우를 돌려준다.
+// Ack는 번역 모듈의 audio.processed 응답을 반영하고 대기 중인 다음 윈도우를 돌려준다.
 func (b *StreamBuffer) Ack(windowID string, sequence int64, reason string) *AudioWindow {
 	if b.inFlight != nil && b.inFlight.Meta.WindowID == windowID && b.inFlight.Meta.Sequence == sequence {
 		if reason == "busy" && b.inFlight.Quiet && b.confirmations > 0 {
@@ -182,7 +181,7 @@ func (b *StreamBuffer) Ack(windowID string, sequence int64, reason string) *Audi
 	return nil
 }
 
-// Consume은 통역 모듈이 확정한 앞부분 샘플만 덜어내고, 남은 오디오로 다음 윈도우를 이어간다.
+// Consume은 번역 모듈이 확정한 앞부분 샘플만 덜어내고, 남은 오디오로 다음 윈도우를 이어간다.
 func (b *StreamBuffer) Consume(windowID string, throughSamples int) *AudioWindow {
 	if windowID != b.WindowID() || throughSamples < 1 || throughSamples > b.frames {
 		return nil
@@ -221,7 +220,8 @@ func (b *StreamBuffer) Consume(windowID string, throughSamples int) *AudioWindow
 	return b.pump()
 }
 
-// Discard는 현재 미소비 윈도우를 비우고 다음 윈도우 번호로 넘어간다.
+// Discard는 미소비 윈도우를 비우고 다음 윈도우 번호로 넘어간다.
+// interpreter.Session은 닫힌 윈도우 번호를 재사용할 수 없어 번호를 올려야 한다.
 func (b *StreamBuffer) Discard(windowID string) {
 	if windowID != "" && windowID != b.WindowID() {
 		return
@@ -239,7 +239,6 @@ func (b *StreamBuffer) Discard(windowID string) {
 	b.lastSentMS = math.Inf(-1)
 }
 
-// Close는 버퍼를 닫아 추가 입력을 무시한다.
 func (b *StreamBuffer) Close() {
 	b.closed = true
 	b.chunks = nil
