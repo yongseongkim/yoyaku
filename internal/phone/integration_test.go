@@ -295,3 +295,26 @@ func TestFactChangesInvalidateApprovalAndRejectStaleRevision(t *testing.T) {
 		}
 	}
 }
+func TestMediaSocketIgnoresServerReadTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := NewMock(ctx)
+	m.Delay = 5 * time.Millisecond
+	ms := httptest.NewServer(m)
+	var app *Application
+	as := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { app.ServeHTTP(w, r) }))
+	as.Config.ReadTimeout = 40 * time.Millisecond
+	as.Start()
+	app = NewApplication(ctx, "../..", as.URL, ms.URL, m)
+	h := &harness{t, m, ms, as, app}
+	t.Cleanup(func() { app.Close(); m.Close(); cancel(); as.Close(); ms.Close() })
+	id := h.create("available")
+	h.ready(id, "greeting")
+	// HTTP ReadTimeout(40 ms)보다 길게 대기해도 Media Streams WebSocket은 유지되어야 한다.
+	time.Sleep(110 * time.Millisecond)
+	_, s := h.request("/api/calls/"+id, nil, "")
+	if s["status"] != "in-progress" {
+		t.Fatalf("Media socket closed on HTTP ReadTimeout: %v", s)
+	}
+	h.reply(id, "request")
+	h.ready(id, "name")
+}

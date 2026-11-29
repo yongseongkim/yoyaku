@@ -130,12 +130,31 @@ func TestCorrectionInvalidatesLateReadyResult(t *testing.T) {
 }
 
 func TestCorrectionCueAndMissingAlignment(t *testing.T) {
-	text := "두 명입니다. 아니 네 명입니다."
-	cs := candidates(text, []Word{{Word: "두 명입니다.", End: 1}, {Word: "아니 네 명입니다.", End: 2}}, 48000)
-	if len(cs) != 1 || cs[0].text != text {
-		t.Fatalf("correction split: %#v", cs)
+	for _, tc := range []struct {
+		first, second string
+		shouldSplit   bool
+	}{
+		{"두 명입니다.", "아니 네 명입니다.", false},
+		{"취소하려고요.", "아, 그게 아니라 시간만 바꾸려고요.", false},
+		{"2名です。", "あ、そうじゃなくて4名です。", false},
+		{"2名です。", "あ、すみません、4名です。", false},
+		{"11월 14일입니다.", "인원은", true},
+		{"本日は満席です。", "明日でしたら", true},
+	} {
+		text := tc.first + " " + tc.second
+		if strings.HasSuffix(tc.first, "。") {
+			text = tc.first + tc.second
+		}
+		cs := candidates(text, []Word{{Word: tc.first, End: 1}, {Word: tc.second, End: 2}}, 48000)
+		if tc.shouldSplit {
+			if len(cs) != 2 || cs[0].text != tc.first || cs[1].text != text {
+				t.Fatalf("expected prefix split for %q: %#v", text, cs)
+			}
+		} else if len(cs) != 1 || cs[0].text != text {
+			t.Fatalf("correction split for %q: %#v", text, cs)
+		}
 	}
-	if len(candidates(text, nil, 48000)) != 0 {
+	if len(candidates("두 명입니다. 아니 네 명입니다.", nil, 48000)) != 0 {
 		t.Fatal("unaligned source accepted")
 	}
 }
@@ -167,5 +186,60 @@ func TestInvalidLabelAndMissingWordTimesNeverAuthorizeSpeech(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("missing alignment hidden")
+	}
+}
+
+func TestObserveTextStreamCommitsOnceForGrowingReservationUtterance(t *testing.T) {
+	var judgeCalls, translateCalls atomic.Int64
+	h := setup(t, &fakeBackend{
+		judge: func(_ context.Context, in ChunkInput, _ string) (Result, error) {
+			judgeCalls.Add(1)
+			if in.Text == "2명으로 예약하려고 하는데요." {
+				return Result{Text: "R"}, nil
+			}
+			return Result{Text: "W"}, nil
+		},
+		translate: func(_ context.Context, in TranslationInput, _ string) (Result, error) {
+			translateCalls.Add(1)
+			return Result{Text: "2名で予約したいのですが。"}, nil
+		},
+	})
+	observe := func(text string, seq int64, samples int, end float64, quiet float64) {
+		meta := Audio{Track: "user", WindowID: "user-1", Sequence: seq, Samples: samples, QuietMS: quiet}
+		rec := Recognition{Text: text, Words: []Word{{Word: text, Start: 0, End: end}}, Language: "ko-KR"}
+		if err := h.s.Observe(meta, rec); err != nil {
+			t.Fatal(err)
+		}
+		h.next("audio.processed", func(e Event) bool { return e["sequence"] == seq })
+	}
+
+	// 점진적으로 늘어나는 발화는 중간 구간에서 절대 음성 출력을 내지 않아야 한다.
+	observe("2명으로", 1, 16000, 0.5, 0)
+	h.at.Add(700)
+	observe("2명으로", 2, 24000, 0.5, 700)
+	if e := h.next("chunk.decision", nil); e["label"] != "W" {
+		t.Fatalf("expected W for prefix, got %#v", e)
+	}
+	h.at.Add(300)
+	observe("2명으로 예약하려고", 3, 32000, 1.2, 0)
+	h.at.Add(700)
+	observe("2명으로 예약하려고", 4, 44000, 1.2, 700)
+	if e := h.next("chunk.decision", nil); e["label"] != "W" {
+		t.Fatalf("expected W for partial verb, got %#v", e)
+	}
+	h.at.Add(300)
+	observe("2명으로 예약하려고 하는데요.", 5, 56000, 2.0, 200)
+	h.at.Add(700)
+	observe("2명으로 예약하려고 하는데요.", 6, 64000, 2.0, 900)
+
+	tts := h.next("tts.request", nil)
+	if tts["source_text"] != "2명으로 예약하려고 하는데요." || tts["text"] != "2名で予約したいのですが。" {
+		t.Fatalf("unexpected tts.request: %#v", tts)
+	}
+	// 같은 윈도우로 뒤늦은 중복 입력이 와도 이미 retired 상태이므로 두 번 송출되지 않는다.
+	h.at.Add(700)
+	observe("2명으로 예약하려고 하는데요.", 7, 64000, 2.0, 900)
+	if translateCalls.Load() != 1 || judgeCalls.Load() != 3 {
+		t.Fatalf("expected translate=1 judge=3, got translate=%d judge=%d", translateCalls.Load(), judgeCalls.Load())
 	}
 }

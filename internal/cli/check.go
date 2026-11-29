@@ -32,16 +32,18 @@ func check(ctx context.Context, root string, out io.Writer) error {
 	}
 	rows := []row{}
 	failed := false
-	for _, c := range []struct{ text, language, label string }{{"두 명 예약하고", "ko-KR", "W"}, {"두 명 예약하고 싶습니다.", "ko-KR", "R"}, {"何名様でしょうか。", "ja-JP", "R"}, {"19時が無理なら", "ja-JP", "W"}} {
-		result, e := client.Judge(ctx, interpreter.ChunkInput{Text: c.text, Language: c.language}, identity.Profile)
-		r := row{Task: "readiness", Source: c.text, Expected: c.label, Output: result.Text, LatencyMS: result.LatencyMS}
-		if e != nil {
-			r.Error = e.Error()
+	if !identity.TranslationOnly {
+		for _, c := range []struct{ text, language, label string }{{"두 명 예약하고", "ko-KR", "W"}, {"두 명 예약하고 싶습니다.", "ko-KR", "R"}, {"何名様でしょうか。", "ja-JP", "R"}, {"19時が無理なら", "ja-JP", "W"}} {
+			result, e := client.Judge(ctx, interpreter.ChunkInput{Text: c.text, Language: c.language}, identity.Profile)
+			r := row{Task: "readiness", Source: c.text, Expected: c.label, Output: result.Text, LatencyMS: result.LatencyMS}
+			if e != nil {
+				r.Error = e.Error()
+			}
+			if e != nil || result.Text != c.label {
+				failed = true
+			}
+			rows = append(rows, r)
 		}
-		if e != nil || result.Text != c.label {
-			failed = true
-		}
-		rows = append(rows, r)
 	}
 	for _, c := range []struct{ text, source, target string }{{"두 명 예약하고 싶습니다.", "ko-KR", "ja-JP"}, {"何名様でしょうか。", "ja-JP", "ko-KR"}, {"まだ予約は確定していません。", "ja-JP", "ko-KR"}, {"7시가 아니라 7시 반입니다.", "ko-KR", "ja-JP"}} {
 		result, e := client.Translate(ctx, interpreter.TranslationInput{Text: c.text, Source: c.source, Target: c.target}, identity.Profile)

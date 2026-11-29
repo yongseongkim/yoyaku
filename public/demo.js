@@ -71,7 +71,9 @@ function scroll() { const pane = $('conversation'); pane.scrollTop = pane.scroll
 function translated(item, result, stt) {
   const target = item.querySelector('.translated'); target.textContent = result.text; target.classList.remove('pending');
   const timing = stt ? `음성 인식 ${stt.latency_ms}ms · 번역 ${result.latency_ms}ms · 녹음 ${(stt.audio_duration_ms / 1000).toFixed(1)}초` : `번역 ${result.latency_ms}ms`;
-  item.querySelector('.meta').textContent = timing + (result.model ? ` · ${models.find(model => model.id === result.model)?.name ?? result.model}` : '');
+  const modelLabel = result.model ? (models.find(model => model.id === result.model)?.name ?? result.model) : '';
+  const versions = [stt?.prompt_version, result.prompt_version].filter(Boolean).join(' · ');
+  item.querySelector('.meta').textContent = [timing, modelLabel, versions].filter(Boolean).join(' · ');
   if (item.caseStep.reference && !item.querySelector('details')) {
     const details = document.createElement('details'), summary = document.createElement('summary'), reference = document.createElement('p');
     summary.textContent = item.classList.contains('shop') ? '기대 의미 보기 · 사람이 비교하는 참고' : '답변 예시의 일본어 참고 · 다른 답변도 가능';
@@ -86,7 +88,7 @@ function stopAudio() {
   $('stop-audio').disabled = true;
 }
 async function speak(text, token) {
-  const response = await fetch('/api/speak', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: controller.signal });
+  const response = await fetch('/api/speak', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, source: 'rehearsal' }), signal: controller.signal });
   if (!response.ok) { const result = await response.json(); throw new Error(result.error || '음성을 만들지 못했습니다.'); }
   const blob = await response.blob();
   if (!current(token)) return;
@@ -178,6 +180,7 @@ async function checkHealth() {
     const response = await fetch('/api/health'); services = await response.json();
     $('health').textContent = `번역 ${services.translation ? `연결됨 (${services.model || '로컬'})` : '꺼짐'} · 음성 인식 ${services.speech ? '연결됨' : '꺼짐'} · Mac 일본어 음성`;
     if (!services.translation || !services.speech) showError('로컬 서비스가 꺼져 있어요. ./yoyaku serve를 실행하고 다시 확인을 눌러 주세요.');
+    else if (services.live_active) showError('연속 통역이 실행 중이에요. 문장 연습이나 모델 전환 전에 연속 통역을 종료해 주세요.');
     else showError();
   } catch { showError('시연 서버 연결을 확인해 주세요.'); $('health').textContent = '연결 실패'; }
   await loadModels(); refresh();
