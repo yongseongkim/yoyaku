@@ -286,9 +286,10 @@ make vet
 ./yoyaku models switch gemma26b
 ```
 
-`./yoyaku models list`에서 설치할 수 있는 Gemma 모델(`gemma26b`, `gemma12b`, `gemmae4b`)을 확인하고, 처음 쓰는 모델은 `./yoyaku models setup 프로필ID`로 내려받으세요.
-세 모델 모두 번역 시점 판단과 번역을 함께 지원하므로 문장 연습, 연속 통역(`/live`), 전화 통역(`/phone`, 로컬 LLM 모의 매장 포함)에 바로 쓸 수 있습니다.
-기본 모델로 Gemma 4를 고른 근거와 다른 후보 모델 비교 결과는 벤치마크 기록에 남아 있습니다. [모델별 비교 결과](benchmark/models.md)
+`./yoyaku models list`에서 설치·전환할 수 있는 전체 모델 ID를 확인하고, 처음 쓰는 모델은 `./yoyaku models setup 프로필ID`로 내려받으세요.
+연속 통역(`/live`)과 전화 통역(`/phone`, 로컬 LLM 모의 매장 포함)에는 번역 시점 판단과 번역을 함께 지원하는 범용 모델(`gemma26b`, `gemma12b`, `gemmae4b`, `qwen9b`, `tinyayawater` 등)을 사용합니다.
+설치된 모델은 문장 연습(`/`)과 전화 통역(`/phone`) 화면 상단에서도 바로 전환할 수 있습니다.
+Tencent HY-MT1.5(`hymt18b`, `hymt7b`)와 TranslateGemma(`translate12b`)는 문장 연습에서 쓸 수 있는 번역 전용 모델입니다. [모델별 비교 결과](benchmark/models.md)
 
 | 포트 | 역할 |
 | --- | --- |
