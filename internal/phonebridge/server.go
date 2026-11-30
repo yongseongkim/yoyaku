@@ -29,7 +29,10 @@ type ServerConfig struct {
 	Transcriber   Transcriber
 	Synthesizer   Synthesizer
 	ShopResponder ShopResponder
-	PhoneOptions  LocalPhoneOptions
+	// Summarizer가 설정되면 확정된 대화에서 유휴 시점에만 사용자 참고용 예약 요약 카드를 비동기로 갱신한다.
+	Summarizer      ReservationSummarizer
+	SummaryDebounce time.Duration
+	PhoneOptions    LocalPhoneOptions
 	// LogDir은 세션별 모듈 통신 파일 로그(JSONL)와 WAV 녹음을 저장할 디렉터리다.
 	// 비어 있고 Root가 있으면 <Root>/.artifacts/phone-sessions 를 사용한다.
 	LogDir string
@@ -61,6 +64,7 @@ type bridgedCall struct {
 	bridge          *Bridge
 	line            *LocalPhone
 	shop            *MockShopPeer
+	summary         *ReservationTracker
 	recorder        *SessionRecorder
 	release         func()
 	subscribers     map[chan interpreter.Event]struct{}
@@ -379,13 +383,23 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		})
 		shop.SetRecorder(rec)
 	}
+	var tracker *ReservationTracker
+	if s.cfg.Summarizer != nil {
+		tracker = NewReservationTracker(callCtx, modelName, s.cfg.Summarizer, s.cfg.SummaryDebounce, rec, func(ev interpreter.Event) {
+			s.broadcast(call, ev)
+		})
+	}
 	call.bridge = bridge
 	call.line = line
 	call.shop = shop
+	call.summary = tracker
 
 	s.mu.Lock()
 	if s.active != nil || s.closed {
 		s.mu.Unlock()
+		if tracker != nil {
+			tracker.Close()
+		}
 		if shop != nil {
 			shop.Close()
 		}
@@ -732,6 +746,7 @@ func (s *Server) fanoutEvents(c *bridgedCall) {
 			if !ok {
 				return
 			}
+			c.summary.RecordEvent(ev)
 			s.broadcast(c, ev)
 		}
 	}
@@ -749,6 +764,8 @@ func (s *Server) closeCall(c *bridgedCall, status string) {
 	}
 	shop := c.shop
 	c.shop = nil
+	tracker := c.summary
+	c.summary = nil
 	line := c.line
 	c.line = nil
 	rec := c.recorder
@@ -762,6 +779,9 @@ func (s *Server) closeCall(c *bridgedCall, status string) {
 		Payload: map[string]any{"status": status},
 	})
 
+	if tracker != nil {
+		tracker.Close()
+	}
 	if shop != nil {
 		shop.Close()
 	}

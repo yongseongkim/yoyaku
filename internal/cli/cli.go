@@ -270,7 +270,7 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 			Root:        root,
 			AcquireLive: handler.AcquireLiveSession,
 			NewTranslator: func(sctx context.Context, modelName string) (phonebridge.Translator, error) {
-				return interpreter.New(sctx, client, modelName, interpreter.Options{}), nil
+				return interpreter.New(sctx, client, modelName, interpreter.Options{FastJudge: true}), nil
 			},
 			Transcriber: client,
 			Synthesizer: phonebridge.SynthesizerFunc(app.SynthesizeWAV),
@@ -280,6 +280,26 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 					turns = append(turns, worker.ShopTurn{Role: t.Role, Content: t.Content})
 				}
 				return client.ShopReply(rctx, sysPrompt, turns)
+			}),
+			Summarizer: phonebridge.ReservationSummarizerFunc(func(rctx context.Context, turns []interpreter.Turn, modelName string) (phonebridge.ReservationSummary, error) {
+				res, err := client.ExtractReservationSummary(rctx, turns, modelName)
+				if err != nil {
+					return phonebridge.ReservationSummary{}, err
+				}
+				return phonebridge.ReservationSummary{
+					Status:             res.Status,
+					Date:               res.Date,
+					Time:               res.Time,
+					PartySize:          res.PartySize,
+					Seating:            res.Seating,
+					Name:               res.Name,
+					Phone:              res.Phone,
+					Allergies:          res.Allergies,
+					CancellationPolicy: res.CancellationPolicy,
+					Notes:              res.Notes,
+					PromptVersion:      res.PromptVersion,
+					LatencyMS:          res.LatencyMS,
+				}, nil
 			}),
 		})
 		defer bridge.Close()

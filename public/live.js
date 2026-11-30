@@ -43,15 +43,23 @@ function row(track, id) {
   const key = `${track}:${id}`; if (rows.has(key)) return rows.get(key);
   $('live-conversation').querySelector('.empty')?.remove();
   const article = document.createElement('article'); article.className = `message ${track}`;
-  for (const [name, text] of [['role', track === 'shop' ? 'A · 日本語 → 한국어' : 'B · 한국어 → 日本語'], ['original', ''], ['translated pending', '인식과 번역을 기다리고 있어요…'], ['meta', '잠정 원문']]) {
+  for (const [name, text] of [['role', track === 'shop' ? 'A · 日本語 → 한국어' : 'B · 한국어 → 日本語'], ['original', ''], ['translated pending', '인식과 번역을 기다리고 있어요…'], ['meta', '잠정 원문'], ['warnings', '']]) {
     const p = document.createElement('p'); p.className = name; p.textContent = text;
     if (name === 'original') p.lang = track === 'shop' ? 'ja' : 'ko';
     if (name.startsWith('translated')) p.lang = track === 'shop' ? 'ko' : 'ja';
+    if (name === 'warnings') p.hidden = true;
     article.append(p);
   }
   $('live-conversation').append(article); rows.set(key, article);
   if (rows.size > 80) { const old = rows.keys().next().value; rows.get(old).remove(); rows.delete(old); }
   return article;
+}
+function renderWarnings(item, warnings) {
+  const el = item.querySelector('.warnings');
+  if (!el) return;
+  const msgs = Array.isArray(warnings) ? warnings.map(w => w?.message).filter(Boolean) : [];
+  el.textContent = msgs.map(m => `⚠ ${m}`).join(' / ');
+  el.hidden = msgs.length === 0;
 }
 function send(message) { if (socket?.readyState === 1) socket.send(JSON.stringify(message)); }
 function render(event) {
@@ -63,21 +71,25 @@ function render(event) {
   if (event.type === 'recovery') { error(event.message ?? '의미를 더 확인하고 있어요. 이어서 말하거나 통역을 다시 시작해 주세요.'); return; }
   if (event.type === 'error') return end(event.message);
   if (event.type === 'chunk.wait') { $('live-status').textContent = event.reason === 'meaning_incomplete' ? '이어지는 말을 기다려요' : '원문 안정화 확인 중'; return; }
-  if (event.type === 'chunk.decision') { $('live-status').textContent = `${event.track === 'shop' ? '일본어' : '한국어'} 구간 ${event.label === 'R' ? '의미 완결' : '이어서 듣기'}`; return; }
+  if (event.type === 'chunk.decision') { $('live-status').textContent = `${event.track === 'shop' ? '일본어' : '한국어'} 구간 ${event.label === 'R' ? '의미 완결' : '이어서 듣기'}${event.fast_path ? ' · 규칙 즉시' : ''}`; return; }
   if (event.type === 'transcript' || event.type === 'source.commit') {
     const item = row(event.track, event.window_id); item.querySelector('.original').textContent = event.text;
     item.querySelector('.meta').textContent = event.type === 'source.commit' ? '안정된 의미 구간 확정' : `인식 ${event.latency_ms ?? '—'}ms · 잠정 원문`;
+    renderWarnings(item, event.warnings);
   } else if (event.type === 'caption.update') {
     const item = row('shop', event.segment_id); item.querySelector('.translated').textContent = event.text;
     item.querySelector('.translated').classList.toggle('pending', event.provisional);
     item.querySelector('.meta').textContent = `${event.provisional ? '잠정 자막 · 이후 수정될 수 있어요' : '확정 자막'} · ${event.model ?? ''}`;
+    renderWarnings(item, event.warnings);
   } else if (event.type === 'caption.invalidate') {
     const item = row('shop', event.segment_id); item.querySelector('.translated').textContent = '원문 변경 · 자막 수정 중…';
     item.querySelector('.translated').classList.add('pending');
+    renderWarnings(item, []);
   } else if (event.type === 'tts.request') {
     const item = row('user', event.segment_id); item.querySelector('.original').textContent = event.source_text;
     item.querySelector('.translated').textContent = event.text; item.querySelector('.translated').classList.remove('pending');
     item.querySelector('.meta').textContent = `확정 번역 · ${event.model ?? ''}`;
+    renderWarnings(item, event.warnings);
     if ($('live-speak').checked) speech.enqueue(event);
   }
   $('live-conversation').scrollTop = $('live-conversation').scrollHeight;

@@ -55,7 +55,7 @@ func TestSharedPromptsAndSourceOnlyJudgeRequest(t *testing.T) {
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"R"},"finish_reason":"length"}]}`)
 	})
 	result, err := c.Judge(t.Context(), interpreter.ChunkInput{Text: "두 명입니다.", Language: "ko-KR", Previous: "何名様でしょうか。"}, "gemma26b")
-	if err != nil || result.Text != "R" || result.PromptVersion != "chunk-readiness-v1" {
+	if err != nil || result.Text != "R" || result.PromptVersion != Prompts.ChunkVersion {
 		t.Fatalf("%#v %v", result, err)
 	}
 }
@@ -69,7 +69,7 @@ func TestTranslationUsesSamePromptAndRejectsTruncation(t *testing.T) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		messages := body["messages"].([]any)
-		if messages[0].(map[string]any)["content"] != Prompts.Translations["ko-KR:ja-JP"] || body["max_tokens"] != float64(256) {
+		if messages[0].(map[string]any)["content"] != Prompts.Translations["ko-KR:ja-JP"] || body["max_tokens"] != float64(512) {
 			t.Error("translation prompt changed")
 		}
 		var input map[string]any
@@ -83,9 +83,12 @@ func TestTranslationUsesSamePromptAndRejectsTruncation(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": "二人です。"}, "finish_reason": finish}}})
 	})
+	if strings.Contains(Prompts.Translations["ja-JP:ko-KR"], "渋谷는 시부야") {
+		t.Fatal("hardcoded test fixture rule remained in ja-JP:ko-KR prompt")
+	}
 	input := interpreter.TranslationInput{Text: "두 명입니다.", Source: "ko-KR", Target: "ja-JP"}
 	result, err := c.Translate(t.Context(), input, "gemma26b")
-	if err != nil || result.Text != "二人です。" {
+	if err != nil || result.Text != "二人です。" || result.PromptVersion != Prompts.TranslationVersion {
 		t.Fatal(result, err)
 	}
 	truncate.Store(true)
@@ -216,7 +219,7 @@ func TestInferenceQueueSerialBoundedAndCancelledPendingSkipped(t *testing.T) {
 		done <- err
 	}()
 	deadline := time.Now().Add(time.Second)
-	for len(q.jobs) == 0 && time.Now().Before(deadline) {
+	for q.pendingLen() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	if _, err := q.do(ctx, func(context.Context) (any, error) { return nil, nil }); err == nil || !strings.Contains(err.Error(), "queue is full") {
@@ -229,6 +232,148 @@ func TestInferenceQueueSerialBoundedAndCancelledPendingSkipped(t *testing.T) {
 	// 첫 요청의 결과를 받기 전에 대기 중인 요청을 취소해도 모델은 첫 요청만 처리해야 한다.
 	if calls.Load() != 1 {
 		t.Fatal("cancelled pending work reached model")
+	}
+}
+
+func TestPriorityQueueOrdersUrgentWorkAndSkipsLowPriorityUnderLoad(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := newQueue(ctx, 4)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := q.doWith(ctx, enqueueOptions{priority: priorityFinalCaption}, func(context.Context) (any, error) {
+			close(entered)
+			<-release
+			return nil, nil
+		})
+		firstDone <- err
+	}()
+	<-entered
+
+	// 실행 중인 작업이 있을 때 유휴 전용(onlyWhenIdle) 요약 작업은 즉시 ErrDeferred로 양보해야 한다.
+	if _, err := q.doWith(ctx, enqueueOptions{priority: prioritySummary, onlyWhenIdle: true}, func(context.Context) (any, error) {
+		t.Error("idle-only task ran while queue was busy")
+		return nil, nil
+	}); err != interpreter.ErrDeferred {
+		t.Fatalf("expected ErrDeferred for busy idle-only job, got %v", err)
+	}
+
+	var order []string
+	done := make(chan error, 3)
+	enqueue := func(label string, opts enqueueOptions) {
+		go func() {
+			_, err := q.doWith(ctx, opts, func(context.Context) (any, error) {
+				order = append(order, label)
+				return nil, nil
+			})
+			done <- err
+		}()
+	}
+
+	enqueue("provisional", enqueueOptions{priority: priorityProvisional})
+	deadline := time.Now().Add(time.Second)
+	for q.pendingLen() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	enqueue("judge", enqueueOptions{priority: priorityJudge})
+	for q.pendingLen() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	enqueue("user_commit", enqueueOptions{priority: priorityUserCommit})
+	for q.pendingLen() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	// 더 높은 우선순위 작업이 대기 중일 때 skipIfHigherQueued 잠정 자막은 즉시 양보한다.
+	if _, err := q.doWith(ctx, enqueueOptions{priority: priorityProvisional, skipIfHigherQueued: true}, func(context.Context) (any, error) {
+		t.Error("congested provisional task should have been deferred")
+		return nil, nil
+	}); err != interpreter.ErrDeferred {
+		t.Fatalf("expected ErrDeferred for congested provisional job, got %v", err)
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Join(order, ",") != "user_commit,judge,provisional" {
+		t.Fatalf("unexpected priority execution order: %v", order)
+	}
+
+	// 큐가 완전히 비었을 때는 idle-only 요약 작업이 정상 실행된다.
+	val, err := q.doWith(ctx, enqueueOptions{priority: prioritySummary, onlyWhenIdle: true}, func(context.Context) (any, error) {
+		return "idle-ok", nil
+	})
+	if err != nil || val != "idle-ok" {
+		t.Fatalf("idle-only task failed when idle: val=%v err=%v", val, err)
+	}
+}
+
+func TestTranslatePassesCappedRecentTurnsAndExtractsReservationSummary(t *testing.T) {
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			modelReply(w, "gemma")
+			return
+		}
+		var body struct {
+			Messages []struct{ Role, Content string }
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Messages[0].Content == Prompts.Summary {
+			_, _ = io.WriteString(w, "{\"choices\":[{\"message\":{\"content\":\"```json\\n{\\\"status\\\":\\\"requested\\\",\\\"date\\\":\\\"12월 5일\\\",\\\"time\\\":\\\"19:30\\\",\\\"party_size\\\":\\\"4명\\\",\\\"seating\\\":\\\"카운터\\\",\\\"name\\\":\\\"강유리\\\",\\\"phone\\\":\\\"\\\",\\\"allergies\\\":\\\"메밀 알레르기\\\",\\\"cancellation_policy\\\":\\\"당일 전액\\\",\\\"notes\\\":\\\"가예약 아님\\\"}\\n```\"},\"finish_reason\":\"stop\"}]}")
+			return
+		}
+		var input struct {
+			Text   string             `json:"text"`
+			Recent []interpreter.Turn `json:"recent_turns"`
+		}
+		_ = json.Unmarshal([]byte(body.Messages[1].Content), &input)
+		if len(input.Recent) != 4 || input.Recent[0].Text != "t2" || input.Recent[3].Text != "t5" {
+			t.Errorf("recent_turns not capped to last 4: %+v", input.Recent)
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"カウンターでお願いします。"},"finish_reason":"stop"}]}`)
+	})
+
+	tr, err := c.Translate(t.Context(), interpreter.TranslationInput{
+		Text:   "카운터로 부탁해요.",
+		Source: "ko-KR",
+		Target: "ja-JP",
+		Recent: []interpreter.Turn{
+			{Speaker: "shop", Text: "t1"},
+			{Speaker: "user", Text: "t2"},
+			{Speaker: "shop", Text: "t3"},
+			{Speaker: "user", Text: "t4"},
+			{Speaker: "shop", Text: "t5"},
+		},
+	}, "gemma26b")
+	if err != nil || tr.Text != "カウンターでお願いします。" {
+		t.Fatalf("unexpected translate result: %#v err=%v", tr, err)
+	}
+
+	sum, err := c.ExtractReservationSummary(t.Context(), []interpreter.Turn{
+		{Speaker: "shop", Text: "何名様でしょうか。"},
+		{Speaker: "user", Text: "4명이고 강유리입니다. 메밀 알레르기가 있어요."},
+	}, "gemma26b")
+	if err != nil || sum.Status != "requested" || sum.PartySize != "4명" || sum.Name != "강유리" || sum.PromptVersion != Prompts.SummaryVersion {
+		t.Fatalf("unexpected reservation summary: %+v err=%v", sum, err)
+	}
+
+	trOnly := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			modelReply(w, "translate")
+			return
+		}
+		t.Error("translation-only model should not be called for summary")
+	})
+	if _, err := trOnly.ExtractReservationSummary(t.Context(), []interpreter.Turn{{Speaker: "user", Text: "2명"}}, "translate12b"); err == nil {
+		t.Fatal("translation-only model accepted for summary")
 	}
 }
 

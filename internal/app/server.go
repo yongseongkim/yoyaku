@@ -452,7 +452,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	defer conn.CloseNow()
-	session := interpreter.New(ctx, s.client, *h.Model, interpreter.Options{})
+	session := interpreter.New(ctx, s.client, *h.Model, interpreter.Options{FastJudge: true})
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

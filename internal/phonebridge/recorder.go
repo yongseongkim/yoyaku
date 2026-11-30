@@ -58,34 +58,36 @@ type AudioClip struct {
 
 // ConversationTurn은 메인 UI와 히스토리에서 보여 줄 화자별 원어+번역 한 턴이다.
 type ConversationTurn struct {
-	Key         string   `json:"key"`
-	Track       string   `json:"track"`
-	SegmentID   string   `json:"segment_id"`
-	Original    string   `json:"original"`
-	Translated  string   `json:"translated"`
-	Provisional bool     `json:"provisional"`
-	Status      string   `json:"status"`
-	AudioFiles  []string `json:"audio_files,omitempty"`
-	UpdatedAt   string   `json:"updated_at"`
+	Key         string                `json:"key"`
+	Track       string                `json:"track"`
+	SegmentID   string                `json:"segment_id"`
+	Original    string                `json:"original"`
+	Translated  string                `json:"translated"`
+	Provisional bool                  `json:"provisional"`
+	Status      string                `json:"status"`
+	Warnings    []interpreter.Warning `json:"warnings,omitempty"`
+	AudioFiles  []string              `json:"audio_files,omitempty"`
+	UpdatedAt   string                `json:"updated_at"`
 }
 
 // SessionMeta는 통화 세션 디렉터리(meta.json)에 저장되는 요약 정보와 대화·오디오 색인이다.
 type SessionMeta struct {
-	ID              string             `json:"id"`
-	StartedAt       string             `json:"started_at"`
-	EndedAt         string             `json:"ended_at,omitempty"`
-	Status          string             `json:"status"`
-	Model           string             `json:"model"`
-	MockShopEnabled bool               `json:"mock_shop_enabled"`
-	ShopScenario    string             `json:"shop_scenario"`
-	ShopSituation   string             `json:"shop_situation"`
-	LogPath         string             `json:"log_path"`
-	Stats           BridgeStats        `json:"stats"`
-	LogCount        int64              `json:"log_count"`
-	AudioCount      int                `json:"audio_count"`
-	TurnCount       int                `json:"turn_count"`
-	Turns           []ConversationTurn `json:"turns,omitempty"`
-	AudioFiles      []AudioClip        `json:"audio_files,omitempty"`
+	ID                 string              `json:"id"`
+	StartedAt          string              `json:"started_at"`
+	EndedAt            string              `json:"ended_at,omitempty"`
+	Status             string              `json:"status"`
+	Model              string              `json:"model"`
+	MockShopEnabled    bool                `json:"mock_shop_enabled"`
+	ShopScenario       string              `json:"shop_scenario"`
+	ShopSituation      string              `json:"shop_situation"`
+	LogPath            string              `json:"log_path"`
+	Stats              BridgeStats         `json:"stats"`
+	LogCount           int64               `json:"log_count"`
+	AudioCount         int                 `json:"audio_count"`
+	TurnCount          int                 `json:"turn_count"`
+	Turns              []ConversationTurn  `json:"turns,omitempty"`
+	AudioFiles         []AudioClip         `json:"audio_files,omitempty"`
+	ReservationSummary *ReservationSummary `json:"reservation_summary,omitempty"`
 }
 
 type SessionDetail struct {
@@ -515,12 +517,46 @@ func (r *SessionRecorder) RecordTurnEvent(ev interpreter.Event) {
 		turn.Status = "송출 중단됨 (clear)"
 		dirty = true
 	}
+	if warnings := extractEventWarnings(ev["warnings"]); len(warnings) > 0 {
+		turn.Warnings = warnings
+		dirty = true
+	} else if kind == "caption.update" || kind == "tts.request" {
+		if len(turn.Warnings) > 0 {
+			turn.Warnings = nil
+			dirty = true
+		}
+	}
 	if dirty {
 		turn.UpdatedAt = time.Now().Format(time.RFC3339Nano)
 		r.meta.TurnCount = len(r.meta.Turns)
 		r.writeMetaLocked()
 	}
 	r.mu.Unlock()
+}
+
+func extractEventWarnings(v any) []interpreter.Warning {
+	if v == nil {
+		return nil
+	}
+	if ws, ok := v.([]interpreter.Warning); ok {
+		return append([]interpreter.Warning(nil), ws...)
+	}
+	return nil
+}
+
+// SetReservationSummary는 유휴 시점에 추출된 최신 예약 정보 메모를 세션 메타에 저장한다.
+func (r *SessionRecorder) SetReservationSummary(summary ReservationSummary) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finalized {
+		return
+	}
+	copied := summary
+	r.meta.ReservationSummary = &copied
+	r.writeMetaLocked()
 }
 
 func (r *SessionRecorder) Snapshot(stats BridgeStats) (SessionMeta, []CommLogEntry) {

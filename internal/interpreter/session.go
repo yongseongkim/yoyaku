@@ -27,13 +27,15 @@ type translationJob struct {
 type caption struct {
 	id, text, lastText            string
 	revision, lastRevision, order int
-	committed                     bool
+	committed, deferred           bool
+	recent                        []Turn
 	job                           *translationJob
 	debounce, maxWait             *time.Timer
 }
 type outgoing struct {
 	id, text             string
 	generation, sequence int
+	recent               []Turn
 }
 type Session struct {
 	mu                         sync.Mutex
@@ -49,7 +51,8 @@ type Session struct {
 	windows                    map[string]*window
 	working                    map[string]bool
 	retired                    map[string]int64
-	lastShop                   string
+	lastShop, lastUser         string
+	history                    []Turn
 	captions                   map[string]*caption
 	captionOrder               []string
 	captionCount               int
@@ -209,6 +212,26 @@ func (s *Session) Observe(meta Audio, r Recognition) error {
 	return nil
 }
 
+func (s *Session) recentTurnsLocked() []Turn {
+	if len(s.history) == 0 {
+		return nil
+	}
+	out := make([]Turn, len(s.history))
+	copy(out, s.history)
+	return out
+}
+
+func (s *Session) recordTurnLocked(speaker, text string) {
+	text = strings.TrimSpace(text)
+	if text == "" || (speaker != "shop" && speaker != "user") {
+		return
+	}
+	s.history = append(s.history, Turn{Speaker: speaker, Text: text})
+	if len(s.history) > 4 {
+		s.history = s.history[len(s.history)-4:]
+	}
+}
+
 func (s *Session) applyRecognitionLocked(meta Audio, w *window, r Recognition, err error) {
 	text := strings.TrimSpace(r.Text)
 	if err != nil {
@@ -222,12 +245,18 @@ func (s *Session) applyRecognitionLocked(meta Audio, w *window, r Recognition, e
 	if text != w.text {
 		w.revision++
 	}
-	s.emit(Event{"type": "transcript", "track": meta.Track, "window_id": w.id, "revision": w.revision, "sequence": meta.Sequence, "text": text, "latency_ms": r.LatencyMS, "stt_prompt_version": r.PromptVersion})
+	ev := Event{"type": "transcript", "track": meta.Track, "window_id": w.id, "revision": w.revision, "sequence": meta.Sequence, "text": text, "latency_ms": r.LatencyMS, "stt_prompt_version": r.PromptVersion}
+	if warnings := CheckASRSuspicion(meta.Track, text); len(warnings) > 0 {
+		ev["warnings"] = warnings
+	}
+	s.emit(ev)
+	previous := s.lastShop
 	if meta.Track == "shop" {
 		s.lastShop = text
-		s.updateCaption(w.id, text, w.revision, false)
+		previous = s.lastUser
+		s.updateCaption(w.id, text, w.revision, false, nil)
 	}
-	s.observe(meta.Track, w, observation{meta: meta, text: text, words: r.Words, previous: s.lastShop})
+	s.observe(meta.Track, w, observation{meta: meta, text: text, words: r.Words, previous: previous})
 }
 
 func (s *Session) observe(track string, w *window, o observation) {
@@ -282,14 +311,35 @@ func (s *Session) decide(track string, w *window) {
 		return
 	}
 	c := eligible[0]
+	input := ChunkInput{Text: c.text, Language: "ja-JP", Previous: w.previous}
+	if track == "user" {
+		input.Language = "ko-KR"
+	}
+	if s.opts.FastJudge {
+		if label, reason, ok := fastJudge(input, w.quiet); ok {
+			s.emit(Event{
+				"type":           "chunk.decision",
+				"track":          track,
+				"window_id":      w.id,
+				"text":           c.text,
+				"label":          label,
+				"prompt_version": fastJudgePromptVersion,
+				"latency_ms":     0.0,
+				"fast_path":      true,
+				"fast_reason":    reason,
+			})
+			if label == "W" {
+				w.denied[c.text] = true
+				s.decide(track, w)
+			} else {
+				s.commit(track, w, c)
+			}
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, s.opts.Deadline)
 	job := &judgeJob{text: c.text, cancel: cancel}
 	w.judge = job
-	input := ChunkInput{Text: c.text, Language: "ja-JP"}
-	if track == "user" {
-		input.Language = "ko-KR"
-		input.Previous = w.previous
-	}
 	s.emit(Event{"type": "chunk.request", "track": track, "window_id": w.id, "text": job.text})
 	go func() {
 		result, err := s.backend.Judge(ctx, input, s.model)
@@ -338,13 +388,14 @@ func (s *Session) commit(track string, w *window, c candidate) {
 	if c.end == len(w.text) && w.quiet >= 700 {
 		through = w.samples
 	}
+	recent := s.recentTurnsLocked()
 	revision := 1
 	if track == "shop" {
 		revision = w.revision
 		if w.text != c.text {
 			revision++
 		}
-		s.updateCaption(w.id, c.text, revision, true)
+		s.updateCaption(w.id, c.text, revision, true, recent)
 	} else {
 		if len(s.userQueue) >= 64 {
 			s.recovery(track, "output_capacity", "출력 대기열이 가득 찼습니다. 일본어 음성을 중단하고 다시 말해 주세요.")
@@ -352,10 +403,20 @@ func (s *Session) commit(track string, w *window, c candidate) {
 			return
 		}
 		s.outputSequence++
-		s.userQueue = append(s.userQueue, outgoing{w.id, c.text, s.generation, s.outputSequence})
+		s.userQueue = append(s.userQueue, outgoing{w.id, c.text, s.generation, s.outputSequence, recent})
 		s.drainUser()
 	}
-	s.emit(Event{"type": "source.commit", "track": track, "window_id": w.id, "sequence": w.sequence, "revision": revision, "text": c.text, "through_samples": through})
+	s.recordTurnLocked(track, c.text)
+	if track == "shop" {
+		s.lastShop = c.text
+	} else {
+		s.lastUser = c.text
+	}
+	commitEv := Event{"type": "source.commit", "track": track, "window_id": w.id, "sequence": w.sequence, "revision": revision, "text": c.text, "through_samples": through}
+	if warnings := CheckASRSuspicion(track, c.text); len(warnings) > 0 {
+		commitEv["warnings"] = warnings
+	}
+	s.emit(commitEv)
 	s.retired[track] = w.number
 	s.windows[track] = nil
 	s.emit(Event{"type": "audio.consume", "track": track, "window_id": w.id, "through_samples": through})
@@ -377,6 +438,7 @@ func (s *Session) StopOutput(id string) error {
 		s.userJob.cancel()
 		s.userJob = nil
 	}
+	s.resumeDeferredCaptionsLocked()
 	if w := s.windows["user"]; w != nil {
 		if w.judge != nil {
 			w.judge.cancel()

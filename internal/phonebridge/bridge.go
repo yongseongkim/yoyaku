@@ -1012,27 +1012,34 @@ func cloneEventPayload(ev interpreter.Event) map[string]any {
 func summarizeTranslatorEvent(ev interpreter.Event) string {
 	kind := asString(ev["type"])
 	track := asString(ev["track"])
+	warnSuffix := ""
+	if ws, ok := ev["warnings"].([]interpreter.Warning); ok && len(ws) > 0 {
+		warnSuffix = fmt.Sprintf(" [확인 경고 %d건]", len(ws))
+	}
 	switch kind {
 	case "transcript":
-		return fmt.Sprintf("잠정 원문 (%s): %q", track, asString(ev["text"]))
+		return fmt.Sprintf("잠정 원문 (%s): %q%s", track, asString(ev["text"]), warnSuffix)
 	case "chunk.request":
 		return fmt.Sprintf("번역 시점 판단 요청 (%s): %q", track, asString(ev["text"]))
 	case "chunk.wait":
 		return fmt.Sprintf("대기 (%s, %s): %q", track, asString(ev["reason"]), asString(ev["text"]))
 	case "chunk.decision":
+		if fast, _ := ev["fast_path"].(bool); fast {
+			return fmt.Sprintf("규칙 즉시 판단=%s (%s, %s): %q", asString(ev["label"]), track, asString(ev["fast_reason"]), asString(ev["text"]))
+		}
 		return fmt.Sprintf("판단 결과=%s (%s): %q", asString(ev["label"]), track, asString(ev["text"]))
 	case "source.commit":
-		return fmt.Sprintf("원문 구간 1회 확정 (%s, through=%d): %q", track, asInt(ev["through_samples"]), asString(ev["text"]))
+		return fmt.Sprintf("원문 구간 1회 확정 (%s, through=%d): %q%s", track, asInt(ev["through_samples"]), asString(ev["text"]), warnSuffix)
 	case "caption.update":
 		tag := "확정"
 		if prov, _ := ev["provisional"].(bool); prov {
 			tag = "잠정"
 		}
-		return fmt.Sprintf("매장 한국어 자막(%s): %q", tag, asString(ev["text"]))
+		return fmt.Sprintf("매장 한국어 자막(%s): %q%s", tag, asString(ev["text"]), warnSuffix)
 	case "caption.invalidate":
 		return fmt.Sprintf("자막 무효화 (%s): %s", asString(ev["segment_id"]), asString(ev["reason"]))
 	case "tts.request":
-		return fmt.Sprintf("확정 일본어 송출 요청: %q → %q", asString(ev["source_text"]), asString(ev["text"]))
+		return fmt.Sprintf("확정 일본어 송출 요청: %q → %q%s", asString(ev["source_text"]), asString(ev["text"]), warnSuffix)
 	case "playback.clear":
 		return fmt.Sprintf("재생 중단 지시 (command=%s, next_gen=%d)", asString(ev["command_id"]), asInt(ev["next_generation"]))
 	case "audio.consume":

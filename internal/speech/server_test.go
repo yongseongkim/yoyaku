@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"yoyaku/internal/interpreter"
 )
@@ -94,7 +96,25 @@ func TestShortPartialWindowsDoNotPrimeVocabularyEcho(t *testing.T) {
 	if hint("ja", 16000) != "" || hint("ko", 31999) != "" {
 		t.Fatal("Short window received vocabulary prompt")
 	}
-	if hint("ja", 32000) == "" || hint("ko", 64000) == "" {
+	ja := hint("ja", 32000)
+	ko := hint("ko", 64000)
+	if ja == "" || ko == "" {
 		t.Fatal("Long window lost domain vocabulary")
+	}
+	for _, word := range []string{"어른", "아이", "가예약", "카운터"} {
+		if !strings.Contains(ko, word) {
+			t.Errorf("Korean ASR hint missing %q: %s", word, ko)
+		}
+	}
+	for _, word := range []string{"大人", "子供", "仮予約", "カウンター"} {
+		if !strings.Contains(ja, word) {
+			t.Errorf("Japanese ASR hint missing %q: %s", word, ja)
+		}
+	}
+	w := httptest.NewRecorder()
+	New(&fakeRecognizer{}).ServeHTTP(w, httptest.NewRequest("GET", "/health", nil))
+	var health map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &health); err != nil || health["prompt_version"] != "reservation-asr-v3-native" {
+		t.Fatalf("unexpected speech health: %v %s", err, w.Body.String())
 	}
 }

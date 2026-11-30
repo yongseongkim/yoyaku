@@ -28,6 +28,8 @@ var Prompts struct {
 	TranslationVersion string            `json:"translation_version"`
 	NativeVersion      string            `json:"native_version"`
 	Translations       map[string]string `json:"translations"`
+	SummaryVersion     string            `json:"summary_version"`
+	Summary            string            `json:"summary_prompt"`
 }
 
 func init() {
@@ -46,6 +48,23 @@ type Model struct {
 type ShopTurn struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+}
+
+// ReservationSummary는 확정된 대화에서 유휴 시점에만 추출하는 사용자 참고용 예약 정보 요약이다.
+// 통역기 바깥에서 동작하며 예약을 대신 확정하지 않는다.
+type ReservationSummary struct {
+	Status             string  `json:"status"`
+	Date               string  `json:"date"`
+	Time               string  `json:"time"`
+	PartySize          string  `json:"party_size"`
+	Seating            string  `json:"seating"`
+	Name               string  `json:"name"`
+	Phone              string  `json:"phone"`
+	Allergies          string  `json:"allergies"`
+	CancellationPolicy string  `json:"cancellation_policy"`
+	Notes              string  `json:"notes"`
+	PromptVersion      string  `json:"prompt_version,omitempty"`
+	LatencyMS          float64 `json:"latency_ms,omitempty"`
 }
 type Client struct {
 	HTTP                          *http.Client
@@ -169,14 +188,179 @@ func (c *Client) Judge(ctx context.Context, input interpreter.ChunkInput, expect
 	if len(previous) > 1000 {
 		input.Previous = string(previous[len(previous)-1000:])
 	}
-	return c.infer(ctx, input, Prompts.Chunk, 4, expected, true, Prompts.ChunkVersion)
+	return c.infer(ctx, input, Prompts.Chunk, 4, expected, true, Prompts.ChunkVersion, enqueueOptions{priority: priorityJudge})
 }
+
+func trimRecentTurns(turns []interpreter.Turn) []interpreter.Turn {
+	if len(turns) == 0 {
+		return nil
+	}
+	if len(turns) > 4 {
+		turns = turns[len(turns)-4:]
+	}
+	out := make([]interpreter.Turn, 0, len(turns))
+	for _, t := range turns {
+		text := strings.TrimSpace(t.Text)
+		if text == "" || (t.Speaker != "shop" && t.Speaker != "user") {
+			continue
+		}
+		r := []rune(text)
+		if len(r) > 300 {
+			text = string(r[len(r)-300:])
+		}
+		out = append(out, interpreter.Turn{Speaker: t.Speaker, Text: text})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (c *Client) Translate(ctx context.Context, input interpreter.TranslationInput, expected string) (interpreter.Result, error) {
 	prompt, ok := Prompts.Translations[input.Source+":"+input.Target]
 	if !ok || strings.TrimSpace(input.Text) == "" || utf8.RuneCountInString(input.Text) > 8192 {
 		return interpreter.Result{}, errors.New("Invalid translation source")
 	}
-	return c.infer(ctx, input, prompt, 256, expected, false, Prompts.TranslationVersion)
+	input.Recent = trimRecentTurns(input.Recent)
+	opts := enqueueOptions{priority: priorityFinalCaption}
+	if input.Provisional {
+		opts = enqueueOptions{priority: priorityProvisional, skipIfHigherQueued: true}
+	} else if input.Target == "ja-JP" {
+		opts = enqueueOptions{priority: priorityUserCommit}
+	}
+	return c.infer(ctx, input, prompt, 512, expected, false, Prompts.TranslationVersion, opts)
+}
+
+// ExtractReservationSummary는 확정된 대화 이력에서 날짜·시각·인원·좌석·성함·취소 규정·확정 언급 여부를
+// 사용자 참고용 JSON으로 추출한다. 실시간 통역을 방해하지 않도록 추론 큐가 완전히 유휴일 때만 실행한다.
+func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpreter.Turn, expected string) (ReservationSummary, error) {
+	if len(turns) == 0 {
+		return ReservationSummary{}, errors.New("Empty dialogue turns")
+	}
+	if len(turns) > 20 {
+		turns = turns[len(turns)-20:]
+	}
+	clean := make([]interpreter.Turn, 0, len(turns))
+	for _, t := range turns {
+		text := strings.TrimSpace(t.Text)
+		if text == "" || (t.Speaker != "shop" && t.Speaker != "user") {
+			continue
+		}
+		r := []rune(text)
+		if len(r) > 400 {
+			text = string(r[:400])
+		}
+		clean = append(clean, interpreter.Turn{Speaker: t.Speaker, Text: text})
+	}
+	if len(clean) == 0 {
+		return ReservationSummary{}, errors.New("Empty dialogue turns")
+	}
+	value, err := c.llm.doWith(ctx, enqueueOptions{priority: prioritySummary, onlyWhenIdle: true}, func(ctx context.Context) (any, error) {
+		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		started := time.Now()
+		model, err := c.Model(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if expected != "" && model.Profile != expected {
+			return nil, errors.New("Model changed during reservation summary")
+		}
+		if model.TranslationOnly {
+			return nil, errors.New("Selected model supports translation only")
+		}
+		payload, err := marshal(map[string]any{"turns": clean})
+		if err != nil {
+			return nil, err
+		}
+		body := map[string]any{
+			"model":                "default_model",
+			"stream":               false,
+			"temperature":          0,
+			"seed":                 0,
+			"max_tokens":           256,
+			"chat_template_kwargs": map[string]bool{"enable_thinking": false},
+			"messages": []map[string]string{
+				{"role": "system", "content": Prompts.Summary},
+				{"role": "user", "content": string(payload)},
+			},
+		}
+		data, err := marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		var response struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+		}
+		if err = c.request(ctx, "POST", c.LLMURL+"/v1/chat/completions", data, map[string]string{"Content-Type": "application/json"}, &response); err != nil {
+			return nil, err
+		}
+		if len(response.Choices) != 1 {
+			return nil, errors.New("Missing reservation summary response")
+		}
+		summary, err := parseReservationSummary(response.Choices[0].Message.Content)
+		if err != nil {
+			return nil, err
+		}
+		after, err := c.Model(ctx)
+		if err != nil || after.Profile != model.Profile {
+			return nil, errors.New("Model changed during reservation summary")
+		}
+		summary.PromptVersion = Prompts.SummaryVersion
+		summary.LatencyMS = float64(time.Since(started).Microseconds()) / 1000
+		return summary, nil
+	})
+	if err != nil {
+		return ReservationSummary{}, err
+	}
+	return value.(ReservationSummary), nil
+}
+
+func parseReservationSummary(raw string) (ReservationSummary, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+	}
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start < 0 || end <= start {
+		return ReservationSummary{}, errors.New("Invalid reservation summary JSON")
+	}
+	var out ReservationSummary
+	if err := json.Unmarshal([]byte(s[start:end+1]), &out); err != nil {
+		return ReservationSummary{}, err
+	}
+	switch strings.TrimSpace(out.Status) {
+	case "unconfirmed", "requested", "waitlist", "confirmed_by_shop", "cancelled":
+		out.Status = strings.TrimSpace(out.Status)
+	default:
+		out.Status = "unconfirmed"
+	}
+	trimField := func(v string) string {
+		v = strings.TrimSpace(v)
+		r := []rune(v)
+		if len(r) > 120 {
+			return string(r[:120])
+		}
+		return v
+	}
+	out.Date = trimField(out.Date)
+	out.Time = trimField(out.Time)
+	out.PartySize = trimField(out.PartySize)
+	out.Seating = trimField(out.Seating)
+	out.Name = trimField(out.Name)
+	out.Phone = trimField(out.Phone)
+	out.Allergies = trimField(out.Allergies)
+	out.CancellationPolicy = trimField(out.CancellationPolicy)
+	out.Notes = trimField(out.Notes)
+	return out, nil
 }
 
 // ShopReply는 통역기 바깥의 모의 매장 직원 테스트에서만 호출한다.
@@ -185,7 +369,7 @@ func (c *Client) ShopReply(ctx context.Context, systemPrompt string, history []S
 	if strings.TrimSpace(systemPrompt) == "" {
 		return "", errors.New("Missing mock shop prompt")
 	}
-	value, err := c.llm.do(ctx, func(ctx context.Context) (any, error) {
+	value, err := c.llm.doWith(ctx, enqueueOptions{priority: priorityMockShop}, func(ctx context.Context) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		model, err := c.Model(ctx)
@@ -248,8 +432,8 @@ func NativePrompt(text, source, target string) string {
 	from, to := names[source], names[target]
 	return fmt.Sprintf("<start_of_turn>user\nYou are a professional %s (%s) to %s (%s) translator. Your goal is to accurately convey the meaning and nuances of the original %s text while adhering to %s grammar, vocabulary, and cultural sensitivities.\nProduce only the %s translation, without any additional explanations or commentary. Please translate the following %s text into %s:\n\n\n%s<end_of_turn>\n<start_of_turn>model\n", from[0], from[1], to[0], to[1], from[0], to[0], to[0], from[0], to[0], strings.TrimSpace(text))
 }
-func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens int, expected string, judge bool, version string) (interpreter.Result, error) {
-	value, err := c.llm.do(ctx, func(ctx context.Context) (any, error) {
+func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens int, expected string, judge bool, version string, opts enqueueOptions) (interpreter.Result, error) {
+	value, err := c.llm.doWith(ctx, opts, func(ctx context.Context) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		started := time.Now()

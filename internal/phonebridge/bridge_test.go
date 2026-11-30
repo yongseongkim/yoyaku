@@ -626,3 +626,69 @@ func TestServerSingleNodeHTTPAndSSEWithMockShopEndToEnd(t *testing.T) {
 		t.Fatalf("expected 404 for invalid audio filename, got %d", badResp.StatusCode)
 	}
 }
+
+func TestReservationTrackerDefersWhenBusyAndPersistsSummaryAndWarnings(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rec, err := NewSessionRecorder(t.TempDir(), "", SessionMeta{ID: "call-20261130-summary01", Model: "gemma26b"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Finalize("completed", BridgeStats{})
+
+	// 경고 이벤트가 세션 메타의 턴에 저장되는지 확인한다.
+	rec.RecordTurnEvent(interpreter.Event{
+		"type":        "tts.request",
+		"track":       "user",
+		"segment_id":  "user-1",
+		"source_text": "14일이 아니라 24일입니다.",
+		"text":        "24日ではなく24日です。",
+		"warnings": []interpreter.Warning{{
+			Code:     "number_mismatch",
+			Severity: "warn",
+			Message:  "원문의 숫자(14)가 번역에서 빠지거나 바뀌었을 수 있습니다. 원문을 확인해 주세요.",
+		}},
+	})
+
+	var calls atomic.Int64
+	gotEv := make(chan interpreter.Event, 4)
+	tracker := NewReservationTracker(ctx, "gemma26b", ReservationSummarizerFunc(func(_ context.Context, turns []interpreter.Turn, _ string) (ReservationSummary, error) {
+		if calls.Add(1) == 1 {
+			return ReservationSummary{}, interpreter.ErrDeferred
+		}
+		return ReservationSummary{
+			Status:    "requested",
+			Date:      "11월 24일",
+			PartySize: "4명",
+			Name:      "강유리",
+		}, nil
+	}), 10*time.Millisecond, rec, func(ev interpreter.Event) {
+		gotEv <- ev
+	})
+	tracker.retryDelay = 15 * time.Millisecond
+	defer tracker.Close()
+
+	tracker.RecordEvent(interpreter.Event{"type": "source.commit", "track": "shop", "window_id": "shop-1", "text": "何名様でしょうか。"})
+	tracker.RecordEvent(interpreter.Event{"type": "source.commit", "track": "user", "window_id": "user-1", "text": "11월 24일 네 명, 강유리입니다."})
+
+	select {
+	case ev := <-gotEv:
+		if ev["type"] != "reservation.summary" {
+			t.Fatalf("unexpected event: %#v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reservation.summary after ErrDeferred retry")
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected retry after ErrDeferred, calls=%d", calls.Load())
+	}
+
+	meta, _ := rec.Snapshot(BridgeStats{})
+	if meta.ReservationSummary == nil || meta.ReservationSummary.Status != "requested" || meta.ReservationSummary.Date != "11월 24일" || meta.ReservationSummary.PartySize != "4명" {
+		t.Fatalf("reservation summary not persisted: %+v", meta.ReservationSummary)
+	}
+	if len(meta.Turns) != 1 || len(meta.Turns[0].Warnings) != 1 || meta.Turns[0].Warnings[0].Code != "number_mismatch" {
+		t.Fatalf("turn warnings not persisted: %+v", meta.Turns)
+	}
+}
