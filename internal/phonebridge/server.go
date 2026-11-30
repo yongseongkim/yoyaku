@@ -26,14 +26,10 @@ type ServerConfig struct {
 	AcquireLive func(ctx context.Context) (release func(), model string, err error)
 	// NewTranslator는 순수 텍스트 스트림 번역 모듈(Translator 인터페이스)을 생성한다.
 	NewTranslator func(ctx context.Context, model string) (Translator, error)
-	// Transcriber는 전화 모듈에서 소리(16 kHz WAV)를 텍스트+타임스탬프로 변환한다.
-	Transcriber Transcriber
-	// Synthesizer는 번역 출력과 모의 매장 대사를 일본어 음성으로 합성한다.
-	Synthesizer Synthesizer
-	// ShopResponder는 Twilio 대신 로컬 LLM으로 가상 매장 직원 응답을 생성한다.
+	Transcriber   Transcriber
+	Synthesizer   Synthesizer
 	ShopResponder ShopResponder
-	// PhoneOptions는 로컬 단일 노드 전화 회선 시뮬레이터의 프레임 간격 등을 지정한다.
-	PhoneOptions LocalPhoneOptions
+	PhoneOptions  LocalPhoneOptions
 	// LogDir은 세션별 모듈 통신 파일 로그(JSONL)와 WAV 녹음을 저장할 디렉터리다.
 	// 비어 있고 Root가 있으면 <Root>/.artifacts/phone-sessions 를 사용한다.
 	LogDir string

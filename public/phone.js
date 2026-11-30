@@ -233,6 +233,7 @@ async function loadModels() {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = `${m.name}${m.default ? ' · 기본' : ''}${m.translation_only ? ' · 번역 전용(전화 불가)' : ''}${m.installed ? '' : ' · 미설치'}`;
+      // 번역 전용 모델이 이미 실행 중이면 현재 상태를 표시하되, 다른 번역 전용·미설치 모델로의 전환은 막는다.
       opt.disabled = (!m.installed || Boolean(m.translation_only)) && m.id !== data.active;
       return opt;
     }));

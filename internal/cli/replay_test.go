@@ -55,7 +55,7 @@ func TestStreamBufferAccumulatesAndConsumesPrefix(t *testing.T) {
 	if first == nil || first.WindowID != "shop-1" || first.Sequence != 1 || first.Samples < 14400 {
 		t.Fatalf("unexpected first window: %#v", first)
 	}
-	// 앞부분 8,000 샘플만 소비하면 다음 윈도우 ID(shop-2)로 넘어가고 뒷부분 오디오를 남겨야 한다.
+	// 앞부분 8,000샘플만 덜어내면 다음 윈도우 ID(shop-2)로 넘어가고 뒷부분 오디오를 남겨야 한다.
 	b.ack(first.WindowID, first.Sequence, "processed")
 	next := b.consume("shop-1", 8000)
 	if b.id() != "shop-2" || b.frames == 0 {
@@ -64,7 +64,7 @@ func TestStreamBufferAccumulatesAndConsumesPrefix(t *testing.T) {
 	if next != nil && next.WindowID != "shop-2" {
 		t.Fatalf("unexpected window after consume: %#v", next)
 	}
-	// 전체를 소비하면 버퍼가 비고 무음은 프리버퍼로만 쌓인다.
+	// 전체를 덜어내면 버퍼가 비고 이후 무음은 프리버퍼로만 쌓인다.
 	b.consume(b.id(), b.frames)
 	if b.frames != 0 {
 		t.Fatalf("expected empty buffer, got %d frames", b.frames)

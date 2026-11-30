@@ -129,7 +129,7 @@ func (s *Server) MountPhone(handler http.Handler) {
 	s.mu.Unlock()
 }
 
-// AcquireLiveSession은 전화 통역 브리지가 단일 실시간 통역 세션을 점유할 수 있도록 잠금을 획득한다.
+// AcquireLiveSession은 /live·문장 연습·모델 전환과 동시에 열리지 않도록 단일 실시간 통역 잠금을 얻고 활성 모델 ID를 돌려준다.
 func (s *Server) AcquireLiveSession(ctx context.Context) (func(), string, error) {
 	s.mu.Lock()
 	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {

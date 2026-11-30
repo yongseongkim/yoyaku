@@ -155,8 +155,8 @@ func restaurantNoise(n int, sampleRate float64, seed int64) []float64 {
 	return bp
 }
 
-// DegradeTelephonySamples는 16 kHz 오디오에 PSTN 전화망 열화를 적용한다.
-// 300~3,400 Hz 대역통과 → 8 kHz 다운샘플링 → 식당 배경 소음 혼합 → G.711 μ-law 왕복 → 16 kHz 복원 순으로 거친다.
+// DegradeTelephonySamples는 16 kHz 오디오를
+// 300~3,400 Hz 대역통과 → 8 kHz 다운샘플링 → 식당 배경 소음 혼합 → G.711 μ-law 왕복 → 16 kHz 복원 순으로 열화한다.
 func DegradeTelephonySamples(samples16k []float32, opts TelephonyOptions) []float32 {
 	if len(samples16k) == 0 {
 		return nil

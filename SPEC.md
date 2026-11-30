@@ -102,14 +102,15 @@ Whisper는 녹음이 쌓일 때마다 같은 구간을 다시 받아쓴다.
 `phonebridge`는 한 Go 프로세스 안에서 WebSocket 없이 동작한다.
 전화 모듈이 소리와 텍스트 사이의 변환(`Transcriber` 음성 인식, `Synthesizer` 일본어 음성 합성 → 8 kHz PCMU)을 전담한다.
 번역 모듈(`Translator.Observe`)에는 텍스트와 단어 끝 시각 스트림만 전달해 번역 시점 판단(R/W)·확정·번역 출력을 분리한다.
-인바운드·아웃바운드 모의 전화 회선(`LocalPhone`)은 8 kHz PCMU 프레임을 20 ms(160바이트)씩 주고받으며 `mark`와 `clear` 신호를 처리한다.
+모의 전화 회선(`LocalPhone`)은 8 kHz PCMU 프레임을 20 ms(160바이트) 단위로 주고받는다.
+송출한 오디오 재생이 끝나는 시점(초당 8,000바이트)에 `mark` 확인을 돌려주고, `clear`를 받으면 대기 중인 `mark` 타이머를 즉시 취소한다.
 재생을 취소한 답변은 `clear` 이후 늦은 `mark` 확인이 와도 전달 완료로 기록하지 않는다.
 전화 상대가 없는 로컬 테스트를 위해 통역기 바깥에 `MockShopPeer`를 둔다.
 `MockShopPeer`는 지정한 매장 상황을 바탕으로 로컬 LLM(`ShopResponder`)이 만든 일본어 대사를 8 kHz PCMU로 회선에 흘린다.
 회선에 들어온 음성은 다시 음성 인식과 번역 모듈을 거쳐 `/phone` 화면(HTTP + SSE)에 한국어 자막으로 표시된다.
 세션별 모듈 간 통신 기록(`module-comm.jsonl`)과 발화별·전체 트랙 WAV 녹음은 `.artifacts/phone-sessions/<call_id>/`에 저장하며 `/api/phone/history`로 조회한다.
 실제 공중전화망(Twilio/PSTN)이나 SIP/PBX 회선 어댑터는 아직 연결하지 않았으므로 `/api/phone/config`는 `real_phone_ready: false`를 돌려주고 UI의 테스트 모드를 ON으로 고정한다.
-추후 실제 전화망을 연결할 때는 `PhoneSink` 인터페이스와 인바운드 PCMU 수신부만 실제 어댑터로 교체한다.
+추후 실제 전화망을 연결할 때는 `PhoneSink` 인터페이스와 인바운드 PCMU 수신부만 실제 어댑터로 교체한다. [전화 브리지](internal/phonebridge/bridge.go) · [모의 회선](internal/phonebridge/local_phone.go) · [모의 매장](internal/phonebridge/mock_shop.go) · [세션 녹음](internal/phonebridge/recorder.go)
 
 ## 실험 기록 보존
 

@@ -224,7 +224,7 @@ func (r *SessionRecorder) Log(entry CommLogEntry) CommLogEntry {
 }
 
 // AppendUserWindowWAV는 브라우저나 파일 주입에서 들어온 누적 한국어 WAV를 추적해
-// 연속 녹음에는 새 샘플만 이어 붙이고, 커밋 시점에 정확한 구간 클립을 잘라낼 수 있게 보관한다.
+// 연속 녹음에는 새 샘플만 이어 붙이고, 확정 시점에 정확한 구간 클립을 잘라낼 수 있게 보관한다.
 func (r *SessionRecorder) AppendUserWindowWAV(windowID string, wav []byte) {
 	if r == nil || windowID == "" || len(wav) <= 44 {
 		return
@@ -254,7 +254,7 @@ func (r *SessionRecorder) AppendUserWindowWAV(windowID string, wav []byte) {
 	}
 }
 
-// ConsumeUserWindow는 앞부분이 덜어진 윈도우가 새 번호로 넘어갈 때 이전 누적 길이가 섞이지 않도록 추적 상태를 지운다.
+// ConsumeUserWindow는 앞부분을 덜어낸 윈도우가 새 번호로 넘어갈 때 이전 누적 길이가 섞이지 않도록 추적 상태를 지운다.
 func (r *SessionRecorder) ConsumeUserWindow(windowID string) {
 	if r == nil || windowID == "" {
 		return
@@ -265,7 +265,7 @@ func (r *SessionRecorder) ConsumeUserWindow(windowID string) {
 	r.mu.Unlock()
 }
 
-// CommitUserMicClip은 확정된 사용자 발화 구간(throughSamples까지)을 개별 WAV 파일로 저장한다.
+// CommitUserMicClip은 확정된 사용자 발화 구간(throughSamples까지, 0 이하이면 현재 윈도우 전체)을 개별 WAV 파일로 저장한다.
 func (r *SessionRecorder) CommitUserMicClip(windowID, text string, throughSamples int) (AudioClip, bool) {
 	if r == nil || windowID == "" {
 		return AudioClip{}, false
@@ -300,7 +300,7 @@ func (r *SessionRecorder) ConsumeShopWindow(windowID string) {
 	r.mu.Unlock()
 }
 
-// CommitShopAudioClip은 확정된 매장 발화 구간(throughSamples까지)을 개별 WAV 파일로 저장한다.
+// CommitShopAudioClip은 확정된 매장 발화 구간(throughSamples까지, 0 이하이면 현재 윈도우 전체)을 개별 WAV 파일로 저장한다.
 func (r *SessionRecorder) CommitShopAudioClip(windowID, text string, throughSamples int) (AudioClip, bool) {
 	if r == nil || windowID == "" {
 		return AudioClip{}, false
@@ -432,7 +432,7 @@ func (r *SessionRecorder) SaveClip(kind, track, label, text, segmentID string, w
 	return clip, nil
 }
 
-// RecordTurnEvent는 대화 원어·번역·송출 상태를 세션 메타(turns)에 반영해 히스토리에서도 메인 화면과 동일하게 재생할 수 있게 한다.
+// RecordTurnEvent는 대화 원어·번역·송출 상태를 세션 메타(turns)에 반영해 히스토리 탭에서도 메인 화면과 같은 대화 목록을 복원할 수 있게 한다.
 func (r *SessionRecorder) RecordTurnEvent(ev interpreter.Event) {
 	if r == nil {
 		return
