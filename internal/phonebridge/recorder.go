@@ -503,15 +503,34 @@ func (r *SessionRecorder) RecordTurnEvent(ev interpreter.Event) {
 		if src := asString(ev["source_text"]); src != "" {
 			turn.Original = src
 		}
-		turn.Translated = asString(ev["text"])
-		turn.Provisional = false
-		turn.Status = "8 kHz PCMU 합성·송출 대기"
+		if full := asString(ev["full_text"]); full != "" {
+			turn.Translated = full
+		} else {
+			turn.Translated = asString(ev["text"])
+		}
+		finalChunk := true
+		if fc, ok := ev["final_chunk"].(bool); ok {
+			finalChunk = fc
+		}
+		turn.Provisional = !finalChunk
+		if !finalChunk {
+			turn.Status = "절 단위 조기 송출 중 (스트리밍)"
+		} else {
+			turn.Status = "8 kHz PCMU 합성·송출 대기"
+		}
 		dirty = true
 	case "playback.started":
+		if full := asString(ev["full_text"]); full != "" {
+			turn.Translated = full
+		}
 		turn.Status = fmt.Sprintf("전화 회선 송출 중 (%dB PCMU)", asInt(ev["pcmu_bytes"]))
 		dirty = true
 	case "playback.completed":
-		turn.Status = "매장 전달 완료 (mark 확인)"
+		if fc, ok := ev["final_chunk"].(bool); ok && !fc {
+			turn.Status = "앞 절 송출 완료 · 이어서 송출 중"
+		} else {
+			turn.Status = "매장 전달 완료 (mark 확인)"
+		}
 		dirty = true
 	case "playback.cancelled":
 		turn.Status = "송출 중단됨 (clear)"

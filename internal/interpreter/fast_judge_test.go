@@ -19,6 +19,8 @@ func TestFastJudgeRulesAndSafetyBoundaries(t *testing.T) {
 		{"ko filler", ChunkInput{Text: "음...", Language: "ko-KR"}, 900, true, "W"},
 		{"ja filler", ChunkInput{Text: "ええと、", Language: "ja-JP"}, 900, true, "W"},
 		{"ko incomplete correction", ChunkInput{Text: "두 명이 아니라", Language: "ko-KR"}, 900, true, "W"},
+		{"ko comma bare correction cue", ChunkInput{Text: "2명, 아니", Language: "ko-KR"}, 900, true, "W"},
+		{"ja comma bare correction cue", ChunkInput{Text: "2名、いや", Language: "ja-JP"}, 900, true, "W"},
 		{"ja incomplete correction", ChunkInput{Text: "2名ではなく", Language: "ja-JP"}, 900, true, "W"},
 		{"ja incomplete negation stem", ChunkInput{Text: "ご予約はまだ確定してい", Language: "ja-JP"}, 900, true, "W"},
 		{"ko open condition", ChunkInput{Text: "취소 수수료가 없으면", Language: "ko-KR"}, 900, true, "W"},
@@ -35,11 +37,14 @@ func TestFastJudgeRulesAndSafetyBoundaries(t *testing.T) {
 		{"ramen noun is not misread as condition", ChunkInput{Text: "라면", Language: "ko-KR"}, 900, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lbl, _, ok := fastJudge(tc.in, tc.quietMS)
+			lbl, _, ok := fastJudge(tc.in, tc.quietMS, 700)
 			if ok != tc.wantOK || lbl != tc.wantLbl {
 				t.Fatalf("fastJudge(%+v, %.0f) = (%q, %v), want (%q, %v)", tc.in, tc.quietMS, lbl, ok, tc.wantLbl, tc.wantOK)
 			}
 		})
+	}
+	if lbl, _, ok := fastJudge(ChunkInput{Text: "감사합니다.", Language: "ko-KR"}, 520, 500); !ok || lbl != "R" {
+		t.Fatalf("expected fast R at 520ms when quietFor=500, got (%q, %v)", lbl, ok)
 	}
 }
 

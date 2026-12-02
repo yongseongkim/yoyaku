@@ -257,6 +257,7 @@ func (s *Server) snapshot(c *bridgedCall) map[string]any {
 func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AutoGreeting    *bool  `json:"auto_greeting"`
+		AutoBargeIn     *bool  `json:"auto_barge_in"`
 		MockShopEnabled *bool  `json:"mock_shop_enabled"`
 		ShopScenario    string `json:"shop_scenario"`
 		ShopSituation   string `json:"shop_situation"`
@@ -277,6 +278,10 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	autoGreeting := true
 	if body.AutoGreeting != nil {
 		autoGreeting = *body.AutoGreeting
+	}
+	autoBargeIn := true
+	if body.AutoBargeIn != nil {
+		autoBargeIn = *body.AutoBargeIn
 	}
 	mockShopEnabled := s.cfg.ShopResponder != nil
 	if body.MockShopEnabled != nil {
@@ -367,7 +372,8 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 
 	var shop *MockShopPeer
 	bridgeOpts := BridgeOptions{
-		Recorder: rec,
+		Recorder:    rec,
+		AutoBargeIn: autoBargeIn,
 		OnPhoneDelivered: func(ja string) {
 			if shop != nil {
 				shop.ReceiveCustomerSpeech(ja)
@@ -510,21 +516,32 @@ func (s *Server) handleEndCall(w http.ResponseWriter, _ *http.Request, c *bridge
 func (s *Server) handleStopOutput(w http.ResponseWriter, r *http.Request, c *bridgedCall) {
 	var body struct {
 		CommandID string `json:"command_id"`
+		Reason    string `json:"reason"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
 	if body.CommandID == "" {
 		body.CommandID = fmt.Sprintf("phone-stop-%d", time.Now().UnixNano())
 	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" {
+		reason = "user_requested"
+	}
+	summary := fmt.Sprintf("사용자 일본어 송출 중단 요청 (command=%s)", body.CommandID)
+	kind := "playback.stop_request"
+	if reason == "barge_in" {
+		summary = fmt.Sprintf("자동 끼어들기(barge-in)로 일본어 송출 중단 요청 (command=%s)", body.CommandID)
+		kind = "playback.barge_in"
+	}
 	c.recorder.Log(CommLogEntry{
-		From: "browser", To: "phone_module", Kind: "playback.stop_request", Track: "user",
-		Summary: fmt.Sprintf("사용자 일본어 송출 중단 요청 (command=%s)", body.CommandID),
-		Payload: map[string]any{"command_id": body.CommandID},
+		From: "browser", To: "phone_module", Kind: kind, Track: "user",
+		Summary: summary,
+		Payload: map[string]any{"command_id": body.CommandID, "reason": reason},
 	})
-	if err := c.bridge.StopOutput(body.CommandID); err != nil {
+	if err := c.bridge.StopOutputWithReason(body.CommandID, reason, reason == "barge_in"); err != nil {
 		writeError(w, 409, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"command_id": body.CommandID, "stats": c.bridge.Stats()})
+	writeJSON(w, 200, map[string]any{"command_id": body.CommandID, "reason": reason, "stats": c.bridge.Stats()})
 }
 
 func (s *Server) handleInjectPhone(w http.ResponseWriter, r *http.Request, c *bridgedCall) {

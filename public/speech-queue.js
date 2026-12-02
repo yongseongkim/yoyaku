@@ -5,9 +5,10 @@ export class SpeechQueue {
     Object.assign(this, { synthesize, play, error });
     this.generation = 0; this.pending = []; this.running = false; this.controller = null; this.closed = false;
   }
+  isActive() { return this.running || this.pending.length > 0; }
   enqueue(effect) {
     if (this.closed || effect.generation !== this.generation) return;
-    if (this.pending.length >= 8) return this.error(new Error('일본어 음성 대기열이 가득 찼습니다. 화면을 확인하고 통역을 다시 시작해 주세요.'));
+    if (this.pending.length >= 16) return this.error(new Error('일본어 음성 대기열이 가득 찼습니다. 화면을 확인하고 통역을 다시 시작해 주세요.'));
     this.pending.push(effect); this.drain();
   }
   async drain() {

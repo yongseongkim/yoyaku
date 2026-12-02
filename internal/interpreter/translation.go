@@ -155,6 +155,41 @@ func (s *Session) resumeDeferredCaptionsLocked() {
 func validText(text string) bool {
 	return strings.TrimSpace(text) != "" && utf8.RuneCountInString(text) <= 8192
 }
+func (s *Session) emitUserTTSLocked(item outgoing, job *translationJob, chunkIndex int, chunkText, fullText string, finalChunk bool, warnings []Warning) bool {
+	if s.closed || s.userJob != job || s.generation != job.generation {
+		return false
+	}
+	s.outputSequence++
+	e := Event{
+		"type":            "tts.request",
+		"track":           "user",
+		"segment_id":      item.id,
+		"source_revision": 1,
+		"source_text":     item.text,
+		"text":            chunkText,
+		"full_text":       fullText,
+		"chunk_index":     chunkIndex,
+		"final_chunk":     finalChunk,
+		"language":        "ja-JP",
+		"generation":      job.generation,
+		"sequence":        s.outputSequence,
+	}
+	if len(warnings) > 0 {
+		e["warnings"] = warnings
+	}
+	if s.clearID != "" {
+		if len(s.held) >= 16 {
+			s.emit(Event{"type": "error", "message": "음성 중단 확인이 없어 통역을 종료합니다."})
+			s.closeLocked()
+			return false
+		}
+		s.held = append(s.held, e)
+	} else {
+		s.emit(e)
+	}
+	return true
+}
+
 func (s *Session) drainUser() {
 	if s.closed || s.userJob != nil || s.userBlocked || len(s.userQueue) == 0 {
 		s.resumeDeferredCaptionsLocked()
@@ -165,39 +200,89 @@ func (s *Session) drainUser() {
 	ctx, cancel := context.WithTimeout(s.ctx, s.opts.Deadline)
 	job := &translationJob{text: item.text, generation: item.generation, revision: 1, cancel: cancel}
 	s.userJob = job
+	input := TranslationInput{
+		Text:   job.text,
+		Source: "ko-KR",
+		Target: "ja-JP",
+		Recent: item.recent,
+	}
+	streamBackend, canStream := s.backend.(StreamingBackend)
+	useStream := s.opts.StreamTTS && canStream
 	go func() {
-		result, err := s.backend.Translate(ctx, TranslationInput{
-			Text:   job.text,
-			Source: "ko-KR",
-			Target: "ja-JP",
-			Recent: item.recent,
-		}, s.model)
+		defer cancel()
+		if useStream {
+			var splitter clauseSplitter
+			var built strings.Builder
+			chunkIndex := 0
+			result, err := streamBackend.TranslateStream(ctx, input, s.model, func(delta string) {
+				chunks := splitter.Push(delta)
+				if len(chunks) == 0 {
+					return
+				}
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				for _, ch := range chunks {
+					built.WriteString(ch)
+					if !s.emitUserTTSLocked(item, job, chunkIndex, ch, built.String(), false, nil) {
+						return
+					}
+					chunkIndex++
+				}
+			})
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.closed || s.userJob != job || s.generation != job.generation {
+				return
+			}
+			if err != nil || ctx.Err() != nil || !validText(result.Text) {
+				s.userJob = nil
+				s.userBlocked = true
+				s.recovery("user", "translation_error", "번역에 실패해 일본어 출력이 멈췄습니다. 원문을 확인하고 일본어 음성 중단을 눌러 다시 말해 주세요.")
+				return
+			}
+			tail := splitter.Flush()
+			warnings := mergeWarnings(CheckASRSuspicion("user", item.text), CheckTranslationNumbers(item.text, result.Text))
+			if len(tail) == 0 && chunkIndex == 0 {
+				tail = []string{result.Text}
+			}
+			for i, ch := range tail {
+				built.WriteString(ch)
+				isLast := i == len(tail)-1
+				var chunkWarnings []Warning
+				full := built.String()
+				if isLast {
+					chunkWarnings = warnings
+					full = result.Text
+				}
+				if !s.emitUserTTSLocked(item, job, chunkIndex, ch, full, isLast, chunkWarnings) {
+					s.userJob = nil
+					return
+				}
+				chunkIndex++
+			}
+			s.userJob = nil
+			s.drainUser()
+			return
+		}
+
+		result, err := s.backend.Translate(ctx, input, s.model)
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		defer cancel()
 		if s.closed || s.userJob != job || s.generation != job.generation {
 			return
 		}
-		s.userJob = nil
 		if err != nil || ctx.Err() != nil || !validText(result.Text) {
+			s.userJob = nil
 			s.userBlocked = true
 			s.recovery("user", "translation_error", "번역에 실패해 일본어 출력이 멈췄습니다. 원문을 확인하고 일본어 음성 중단을 눌러 다시 말해 주세요.")
 			return
 		}
-		e := Event{"type": "tts.request", "track": "user", "segment_id": item.id, "source_revision": 1, "source_text": item.text, "text": result.Text, "language": "ja-JP", "generation": job.generation, "sequence": item.sequence}
-		if warnings := mergeWarnings(CheckASRSuspicion("user", item.text), CheckTranslationNumbers(item.text, result.Text)); len(warnings) > 0 {
-			e["warnings"] = warnings
+		warnings := mergeWarnings(CheckASRSuspicion("user", item.text), CheckTranslationNumbers(item.text, result.Text))
+		if !s.emitUserTTSLocked(item, job, 0, result.Text, result.Text, true, warnings) {
+			s.userJob = nil
+			return
 		}
-		if s.clearID != "" {
-			if len(s.held) >= 8 {
-				s.emit(Event{"type": "error", "message": "음성 중단 확인이 없어 통역을 종료합니다."})
-				s.closeLocked()
-				return
-			}
-			s.held = append(s.held, e)
-		} else {
-			s.emit(e)
-		}
+		s.userJob = nil
 		s.drainUser()
 	}()
 }

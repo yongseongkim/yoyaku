@@ -33,9 +33,9 @@ type caption struct {
 	debounce, maxWait             *time.Timer
 }
 type outgoing struct {
-	id, text             string
-	generation, sequence int
-	recent               []Turn
+	id, text   string
+	generation int
+	recent     []Turn
 }
 type Session struct {
 	mu                         sync.Mutex
@@ -316,7 +316,7 @@ func (s *Session) decide(track string, w *window) {
 		input.Language = "ko-KR"
 	}
 	if s.opts.FastJudge {
-		if label, reason, ok := fastJudge(input, w.quiet); ok {
+		if label, reason, ok := fastJudge(input, w.quiet, s.opts.QuietFor); ok {
 			s.emit(Event{
 				"type":           "chunk.decision",
 				"track":          track,
@@ -385,7 +385,7 @@ func (s *Session) decide(track string, w *window) {
 }
 func (s *Session) commit(track string, w *window, c candidate) {
 	through := c.through
-	if c.end == len(w.text) && w.quiet >= 700 {
+	if c.end == len(w.text) && w.quiet >= s.opts.QuietFor {
 		through = w.samples
 	}
 	recent := s.recentTurnsLocked()
@@ -402,8 +402,7 @@ func (s *Session) commit(track string, w *window, c candidate) {
 			w.blocked = true
 			return
 		}
-		s.outputSequence++
-		s.userQueue = append(s.userQueue, outgoing{w.id, c.text, s.generation, s.outputSequence, recent})
+		s.userQueue = append(s.userQueue, outgoing{id: w.id, text: c.text, generation: s.generation, recent: recent})
 		s.drainUser()
 	}
 	s.recordTurnLocked(track, c.text)
@@ -422,6 +421,14 @@ func (s *Session) commit(track string, w *window, c candidate) {
 	s.emit(Event{"type": "audio.consume", "track": track, "window_id": w.id, "through_samples": through})
 }
 func (s *Session) StopOutput(id string) error {
+	return s.StopOutputWithReason(id, "user_requested")
+}
+
+// StopOutputWithReason은 지정한 사유(user_requested | barge_in 등)로 진행 중인 사용자 출력 세대를 무효화하고 playback.clear를 보낸다.
+func (s *Session) StopOutputWithReason(id, reason string) error {
+	if reason == "" {
+		reason = "user_requested"
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || id == "" || len(id) > 80 || s.stops[id] {
@@ -450,7 +457,7 @@ func (s *Session) StopOutput(id string) error {
 	previous := s.generation
 	s.generation++
 	s.clearID = id
-	s.emit(Event{"type": "playback.clear", "command_id": id, "cancelled_generation": previous, "next_generation": s.generation, "reason": "user_requested"})
+	s.emit(Event{"type": "playback.clear", "command_id": id, "cancelled_generation": previous, "next_generation": s.generation, "reason": reason})
 	return nil
 }
 func (s *Session) Cleared(id string) {

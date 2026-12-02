@@ -270,7 +270,7 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 			Root:        root,
 			AcquireLive: handler.AcquireLiveSession,
 			NewTranslator: func(sctx context.Context, modelName string) (phonebridge.Translator, error) {
-				return interpreter.New(sctx, client, modelName, interpreter.Options{FastJudge: true}), nil
+				return interpreter.New(sctx, client, modelName, interpreter.LowLatencyOptions()), nil
 			},
 			Transcriber: client,
 			Synthesizer: phonebridge.SynthesizerFunc(app.SynthesizeWAV),

@@ -411,3 +411,68 @@ func TestShopReplyUsesLocalGeneralLLMAndRejectsTranslationOnly(t *testing.T) {
 		t.Fatal("translation-only model accepted for ShopReply")
 	}
 }
+
+func TestTranslateStreamParsesSSEJSONFallbackAndRejectsTruncation(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("sse")
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			modelReply(w, "gemma")
+			return
+		}
+		var body struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !body.Stream {
+			t.Error("expected stream=true in TranslateStream request")
+		}
+		switch mode.Load().(string) {
+		case "sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			for _, line := range []string{
+				`data: {"choices":[{"delta":{"content":"2名ではなく、"},"finish_reason":null}]}`,
+				`data: {"choices":[{"delta":{"content":"4名です。"},"finish_reason":"stop"}]}`,
+				`data: [DONE]`,
+			} {
+				_, _ = io.WriteString(w, line+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		case "truncated":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"2名では\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+		case "json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"4名です。"},"finish_reason":"stop"}]}`)
+		}
+	})
+
+	var deltas []string
+	res, err := c.TranslateStream(t.Context(), interpreter.TranslationInput{
+		Text:   "2명이 아니라 4명입니다.",
+		Source: "ko-KR",
+		Target: "ja-JP",
+	}, "gemma26b", func(d string) {
+		deltas = append(deltas, d)
+	})
+	if err != nil || res.Text != "2名ではなく、4名です。" || strings.Join(deltas, "|") != "2名ではなく、|4名です。" {
+		t.Fatalf("unexpected SSE result: res=%#v deltas=%v err=%v", res, deltas, err)
+	}
+
+	mode.Store("truncated")
+	if _, err := c.TranslateStream(t.Context(), interpreter.TranslationInput{Text: "2명", Source: "ko-KR", Target: "ja-JP"}, "gemma26b", nil); err == nil {
+		t.Fatal("truncated SSE translation accepted")
+	}
+
+	mode.Store("json")
+	deltas = nil
+	res, err = c.TranslateStream(t.Context(), interpreter.TranslationInput{Text: "4명입니다.", Source: "ko-KR", Target: "ja-JP"}, "gemma26b", func(d string) {
+		deltas = append(deltas, d)
+	})
+	if err != nil || res.Text != "4名です。" || len(deltas) != 1 || deltas[0] != "4名です。" {
+		t.Fatalf("JSON fallback failed: res=%#v deltas=%v err=%v", res, deltas, err)
+	}
+}

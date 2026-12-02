@@ -45,6 +45,30 @@ var fastIncompleteCorrections = []string{
 	"してい", "できてい", "ありませ", "ございませ", "できませ", "なりませ", "いませ",
 }
 
+// 쉼표나 공백 뒤에 단독으로 붙는 짧은 정정 전환어("2명, 아니", "2名、いや")를 미완성 정정으로 잡는다.
+var fastTrailingCorrectionCues = []string{
+	"아니", "아뇨", "いや", "いえ",
+}
+
+func endsWithCorrectionCue(s string) bool {
+	for _, cue := range fastTrailingCorrectionCues {
+		if s == cue {
+			return true
+		}
+		if strings.HasSuffix(s, cue) {
+			prefix := s[:len(s)-len(cue)]
+			if prefix == "" {
+				return true
+			}
+			r, _ := utf8.DecodeLastRuneInString(prefix)
+			if unicode.IsSpace(r) || strings.ContainsRune(",，、.。", r) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 var fastIncompleteClauses = []string{
 	// 한국어 미완성 조건·연결어미
 	"없으면", "있으면", "하시면", "되면", "아니면", "이라면", "가능하면", "괜찮으면",
@@ -88,7 +112,7 @@ func endsWithJaParticleAfterNoun(s string) bool {
 
 // fastJudge는 LLM 판단을 부르기 전에 명백한 미완성 조각(W)과 고정 짧은 응대(R)를 결정론적으로 거른다.
 // 애매한 문장이나 일반 종결어미는 건드리지 않고 기존 LLM 판단으로 넘긴다.
-func fastJudge(in ChunkInput, quietMS float64) (label, reason string, ok bool) {
+func fastJudge(in ChunkInput, quietMS, quietFor float64) (label, reason string, ok bool) {
 	raw := strings.TrimSpace(in.Text)
 	if raw == "" {
 		return "", "", false
@@ -102,6 +126,9 @@ func fastJudge(in ChunkInput, quietMS float64) (label, reason string, ok bool) {
 	}
 	terminal := endsWithTerminalPunct(raw)
 	if !terminal {
+		if endsWithCorrectionCue(clean) {
+			return "W", "fast_incomplete_correction", true
+		}
 		for _, suffix := range fastIncompleteCorrections {
 			if strings.HasSuffix(clean, suffix) {
 				return "W", "fast_incomplete_correction", true
@@ -125,7 +152,10 @@ func fastJudge(in ChunkInput, quietMS float64) (label, reason string, ok bool) {
 			}
 		}
 	}
-	if quietMS >= 700 && fastCompleteAcks[clean] {
+	if quietFor <= 0 {
+		quietFor = 700
+	}
+	if quietMS >= quietFor && fastCompleteAcks[clean] {
 		return "R", "fast_ack", true
 	}
 	return "", "", false

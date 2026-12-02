@@ -46,6 +46,9 @@ let managedModels = false;
 let modelSwitching = false;
 let stopSeq = 0;
 let busy = false;
+let userTranslating = false;
+let activeOutboundSeqs = new Set();
+let bargeInInFlight = false;
 
 let turnMap = new Map();
 let debugLogs = [];
@@ -1009,7 +1012,8 @@ function renderStats(info) {
   if (!info) return;
   const s = info.stats || {};
   const shopLabel = info.mock_shop_enabled ? `모의 매장(${info.shop_scenario})` : '수동 주입';
-  $('phone-telemetry').textContent = `상대: ${shopLabel} · 수신 ${s.inbound_frames ?? 0}F · 송신 ${s.outbound_frames ?? 0}F · mark ${s.marks_completed ?? 0}/${s.marks_sent ?? 0} · clear ${s.clears_sent ?? 0}`;
+  const bargeTag = s.barge_ins ? ` · 끼어들기 ${s.barge_ins}` : '';
+  $('phone-telemetry').textContent = `상대: ${shopLabel} · 수신 ${s.inbound_frames ?? 0}F · 송신 ${s.outbound_frames ?? 0}F · mark ${s.marks_completed ?? 0}/${s.marks_sent ?? 0} · clear ${s.clears_sent ?? 0}${bargeTag}`;
   if (info.log_path) {
     $('phone-log-path').textContent = info.log_path;
     $('phone-log-path').hidden = !isDebugEnabled();
@@ -1091,8 +1095,23 @@ function handleEvent(ev) {
   if (ev.type === 'phone.attached') { setStatus('전화 회선 연결됨', 'live'); pollStats(); return; }
   if (ev.type === 'phone.detached') { setStatus('전화 회선 분리됨', 'warn'); pollStats(); return; }
   if (ev.type === 'phone.status') { setStatus(`통화 상태: ${ev.status}`); pollStats(); return; }
-  if (ev.type === 'recovery') { showError(ev.message ?? '통역 복구 안내가 도착했습니다.'); return; }
+  if (ev.type === 'recovery') {
+    if (ev.track === 'user') {
+      userTranslating = false;
+      activeOutboundSeqs.clear();
+    }
+    showError(ev.message ?? '통역 복구 안내가 도착했습니다.');
+    return;
+  }
   if (ev.type === 'error') { cleanup(ev.message || '전화 브리지 오류가 발생했습니다.'); return; }
+  if (ev.type === 'playback.clear') {
+    userTranslating = false;
+    activeOutboundSeqs.clear();
+    if (ev.reason === 'barge_in') {
+      setStatus('자동 끼어들기 · 이전 일본어 송출 중단 후 새 발화 듣는 중', 'live');
+    }
+    return;
+  }
   if (ev.type === 'chunk.wait') { setStatus(ev.reason === 'meaning_incomplete' ? '뒷말을 기다리고 있어요 (W)' : '원문 안정화 확인 중', 'live'); return; }
   if (ev.type === 'chunk.decision') {
     const fastTag = ev.fast_path ? ' · 규칙 즉시' : '';
@@ -1107,6 +1126,7 @@ function handleEvent(ev) {
     if (Array.isArray(ev.warnings)) turn.warnings = ev.warnings;
     else if (ev.type === 'transcript') turn.warnings = [];
     if (ev.type === 'source.commit') {
+      if (ev.track === 'user') userTranslating = true;
       turn.status = '안정된 의미 구간 확정 (R)';
       turn.stateTone = 'pending';
     } else {
@@ -1133,30 +1153,39 @@ function handleEvent(ev) {
   } else if (ev.type === 'tts.request') {
     const turn = getOrCreateTurn('user', ev.segment_id);
     if (ev.source_text) turn.original = ev.source_text;
-    turn.translated = ev.text || '';
-    turn.provisional = false;
-    turn.warnings = Array.isArray(ev.warnings) ? ev.warnings : [];
-    turn.status = '8 kHz PCMU 합성·송출 대기';
+    turn.translated = ev.full_text || ev.text || turn.translated;
+    const isFinal = ev.final_chunk !== false;
+    if (ev.sequence !== undefined && ev.sequence !== null) activeOutboundSeqs.add(ev.sequence);
+    if (isFinal) userTranslating = false;
+    turn.provisional = !isFinal;
+    if (Array.isArray(ev.warnings)) turn.warnings = ev.warnings;
+    else if (isFinal) turn.warnings = [];
+    turn.status = isFinal ? '8 kHz PCMU 합성·송출 대기' : '절 단위 조기 송출 중 (스트리밍)';
     turn.stateTone = 'pending';
     renderTurn(turn);
   } else if (ev.type === 'playback.started') {
     const turn = getOrCreateTurn('user', ev.segment_id);
     if (ev.source_text) turn.original = ev.source_text;
-    if (ev.text) turn.translated = ev.text;
+    if (ev.full_text) turn.translated = ev.full_text;
+    else if (ev.text && !turn.translated) turn.translated = ev.text;
     if (ev.audio_file) attachAudioToTurn(turn, ev.audio_file);
-    turn.provisional = false;
+    turn.provisional = ev.final_chunk === false;
     turn.status = `전화 회선으로 송출 중 (${ev.pcmu_bytes ?? 0}B PCMU)`;
     turn.stateTone = 'pending';
     renderTurn(turn);
   } else if (ev.type === 'playback.completed') {
     const turn = getOrCreateTurn('user', ev.segment_id);
-    turn.provisional = false;
-    turn.status = '매장에 전달 완료 (mark 확인)';
-    turn.stateTone = 'done';
+    if (ev.sequence !== undefined && ev.sequence !== null) activeOutboundSeqs.delete(ev.sequence);
+    const isFinal = ev.final_chunk !== false;
+    turn.provisional = !isFinal;
+    turn.status = isFinal ? '매장에 전달 완료 (mark 확인)' : '앞 절 전달 완료 · 다음 절 송출 중';
+    turn.stateTone = isFinal ? 'done' : 'pending';
     renderTurn(turn);
     pollStats();
   } else if (ev.type === 'playback.cancelled') {
     const turn = getOrCreateTurn('user', ev.segment_id);
+    userTranslating = false;
+    activeOutboundSeqs.clear();
     turn.provisional = false;
     turn.status = '일본어 송출 중단됨 (clear)';
     turn.stateTone = 'cancelled';
@@ -1211,6 +1240,7 @@ async function startCall() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         auto_greeting: $('auto-greeting').checked,
+        auto_barge_in: $('auto-barge-in').checked,
         mock_shop_enabled: $('mock-shop-enabled').checked,
         shop_scenario: $('shop-scenario').value,
         shop_situation: $('shop-situation').value,
@@ -1223,6 +1253,9 @@ async function startCall() {
     }
     call = data;
     lastCallId = data.id;
+    userTranslating = false;
+    activeOutboundSeqs.clear();
+    bargeInInFlight = false;
     turnMap.clear();
     debugLogs = [];
     debugSeenSeq.clear();
@@ -1245,6 +1278,8 @@ async function startCall() {
         track: 'user',
         onError: msg => cleanup(msg),
         onLevel: level => { $('phone-user-level').style.width = `${Math.round(level * 100)}%`; },
+        shouldBargeIn: () => Boolean(call) && call.id === activeId && $('auto-barge-in').checked && !bargeInInFlight && (userTranslating || activeOutboundSeqs.size > 0),
+        onBargeIn: () => triggerAutoBargeIn(activeId),
         onWindow: (meta, wav) => {
           if (!call || call.id !== activeId) return;
           sendMicWindow(activeId, meta, wav).catch(err => { if (call?.id === activeId) showError(err.message); });
@@ -1262,14 +1297,37 @@ async function startCall() {
   }
 }
 
+async function triggerAutoBargeIn(activeId) {
+  if (!call || call.id !== activeId || bargeInInFlight) return;
+  bargeInInFlight = true;
+  userTranslating = false;
+  activeOutboundSeqs.clear();
+  // /stop이 서버에 반영되기 전에 새 윈도우가 먼저 도착하지 않도록 잠시만 전송을 보류한다(앞부분 음성은 유지).
+  micCapture?.buffer.pauseSending();
+  setStatus('자동 끼어들기 · 이전 일본어 송출 중단 중…', 'live');
+  try {
+    const command_id = `phone-barge-${++stopSeq}`;
+    await fetch(`/api/phone/calls/${activeId}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command_id, reason: 'barge_in' }),
+    });
+  } catch {} finally {
+    bargeInInFlight = false;
+    if (call?.id === activeId) micCapture?.buffer.resumeSending();
+  }
+}
+
 async function stopOutput() {
   if (!call) return;
+  userTranslating = false;
+  activeOutboundSeqs.clear();
   micCapture?.buffer.discard();
   const command_id = `phone-stop-${++stopSeq}`;
   const res = await fetch(`/api/phone/calls/${call.id}/stop`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command_id }),
+    body: JSON.stringify({ command_id, reason: 'user_requested' }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -1299,6 +1357,9 @@ async function cleanup(message = '') {
   clearInterval(statsTimer);
   statsTimer = null;
   call = null;
+  userTranslating = false;
+  activeOutboundSeqs.clear();
+  bargeInInFlight = false;
   events?.close();
   events = null;
   const oldMic = micCapture;
