@@ -68,6 +68,10 @@ type BridgeOptions struct {
 	OnPhoneDelivered func(japaneseText string)
 	// Recorder가 설정되면 모든 모듈 간 통신 로그(JSONL)와 발화·전체 WAV 녹음을 기록한다.
 	Recorder *SessionRecorder
+	// AutoBargeIn이 참이면 일본어 송출 중 사용자가 다시 말하기 시작할 때 자동으로 clear를 보내고 새 발화로 전환한다.
+	AutoBargeIn      bool
+	BargeInThreshold float64
+	BargeInMS        int
 }
 
 type BridgeStats struct {
@@ -79,6 +83,7 @@ type BridgeStats struct {
 	MarksSent         int64 `json:"marks_sent"`
 	MarksCompleted    int64 `json:"marks_completed"`
 	ClearsSent        int64 `json:"clears_sent"`
+	BargeIns          int64 `json:"barge_ins"`
 	Generation        int   `json:"generation"`
 	OutboundDelivered int64 `json:"outbound_delivered"`
 }
@@ -87,8 +92,11 @@ type outboundSpeech struct {
 	segmentID  string
 	sourceText string
 	text       string
+	fullText   string
 	generation int
 	sequence   int
+	chunkIndex int
+	finalChunk bool
 }
 
 type pendingMark struct {
@@ -96,6 +104,10 @@ type pendingMark struct {
 	segmentID  string
 	sourceText string
 	text       string
+	fullText   string
+	sequence   int
+	chunkIndex int
+	finalChunk bool
 	done       chan struct{}
 }
 
@@ -122,6 +134,9 @@ type Bridge struct {
 	outboundWake      chan struct{}
 	activeSynthCancel context.CancelFunc
 	pendingMarks      map[string]*pendingMark
+	bargeInVoicedMS   float64
+	lastBargeInAt     time.Time
+	bargeInSeq        int64
 	stats             BridgeStats
 	events            chan interpreter.Event
 	closed            bool
@@ -138,6 +153,12 @@ func NewBridge(parent context.Context, translator Translator, transcriber Transc
 	}
 	if opts.STTTimeout <= 0 {
 		opts.STTTimeout = 15 * time.Second
+	}
+	if opts.BargeInThreshold <= 0 {
+		opts.BargeInThreshold = 0.022
+	}
+	if opts.BargeInMS <= 0 {
+		opts.BargeInMS = 260
 	}
 	b := &Bridge{
 		ctx:          ctx,
@@ -449,11 +470,48 @@ func (b *Bridge) ackBufferOnError(meta interpreter.Audio, reason, msg string) {
 	}
 }
 
+func (b *Bridge) isOutboundActiveLocked() bool {
+	return len(b.outboundQueue) > 0 || b.activeSynthCancel != nil || len(b.pendingMarks) > 0
+}
+
 // FeedUserPCM은 16 kHz 한국어 PCM 샘플을 누적 버퍼와 STT를 거쳐 번역 모듈로 보낸다.
+// AutoBargeIn이 켜져 있고 일본어 송출이 진행 중일 때 사용자가 일정 시간 이상 말하면 자동으로 clear를 걸고 새 발화를 보존한다.
 func (b *Bridge) FeedUserPCM(samples16k []float32) error {
 	if len(samples16k) == 0 {
 		return nil
 	}
+	var bargeCmd string
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return errors.New("phone bridge is closed")
+	}
+	if b.opts.AutoBargeIn && b.isOutboundActiveLocked() {
+		if sampleRMS(samples16k) >= b.opts.BargeInThreshold {
+			b.bargeInVoicedMS += float64(len(samples16k)) / 16.0
+			if b.bargeInVoicedMS >= float64(b.opts.BargeInMS) && time.Since(b.lastBargeInAt) >= 600*time.Millisecond {
+				b.bargeInVoicedMS = 0
+				b.lastBargeInAt = time.Now()
+				b.bargeInSeq++
+				bargeCmd = fmt.Sprintf("auto-barge-%d", b.bargeInSeq)
+			}
+		} else {
+			b.bargeInVoicedMS = 0
+		}
+	} else {
+		b.bargeInVoicedMS = 0
+	}
+	b.mu.Unlock()
+
+	if bargeCmd != "" {
+		b.opts.Recorder.Log(CommLogEntry{
+			From: "phone_module", To: "translator", Kind: "playback.barge_in", Track: "user",
+			Summary: fmt.Sprintf("사용자 음성 감지로 자동 끼어들기(barge-in) 중단 (command=%s)", bargeCmd),
+			Payload: map[string]any{"command_id": bargeCmd},
+		})
+		_ = b.StopOutputWithReason(bargeCmd, "barge_in", true)
+	}
+
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
@@ -505,9 +563,29 @@ func (b *Bridge) FeedUserWAV(ctx context.Context, wav []byte, pace time.Duration
 
 // StopOutput은 사용자의 일본어 송출 중단 요청을 번역 모듈에 전달하고 내부 사용자 버퍼를 비운다.
 func (b *Bridge) StopOutput(commandID string) error {
+	return b.StopOutputWithReason(commandID, "user_requested", false)
+}
+
+// StopOutputWithReason은 중단 사유와 버퍼 보존 여부(자동 끼어들기 시 true)를 지정해 송출을 중단한다.
+func (b *Bridge) StopOutputWithReason(commandID, reason string, preserveUserBuffer bool) error {
+	if reason == "" {
+		reason = "user_requested"
+	}
 	b.mu.Lock()
-	b.userBuf.Discard("")
+	if preserveUserBuffer {
+		b.userBuf.ReopenWindow()
+	} else {
+		b.userBuf.Discard("")
+	}
+	if reason == "barge_in" {
+		b.stats.BargeIns++
+	}
 	b.mu.Unlock()
+	if r, ok := b.translator.(interface {
+		StopOutputWithReason(commandID, reason string) error
+	}); ok {
+		return r.StopOutputWithReason(commandID, reason)
+	}
 	return b.translator.StopOutput(commandID)
 }
 
@@ -536,7 +614,11 @@ func (b *Bridge) HandlePhoneMark(name string) {
 		"segment_id":  pm.segmentID,
 		"source_text": pm.sourceText,
 		"text":        pm.text,
+		"full_text":   pm.fullText,
 		"generation":  pm.generation,
+		"sequence":    pm.sequence,
+		"chunk_index": pm.chunkIndex,
+		"final_chunk": pm.finalChunk,
 		"mark":        name,
 	}
 	b.opts.Recorder.RecordTurnEvent(completedEv)
@@ -549,12 +631,21 @@ func (b *Bridge) HandlePhoneMark(name string) {
 			"segment_id":  pm.segmentID,
 			"source_text": pm.sourceText,
 			"text":        pm.text,
+			"full_text":   pm.fullText,
 			"generation":  pm.generation,
+			"sequence":    pm.sequence,
+			"chunk_index": pm.chunkIndex,
+			"final_chunk": pm.finalChunk,
 		},
 	})
 	b.emit(completedEv)
-	if cb != nil {
-		cb(pm.text)
+	// 절 단위 스트리밍 송출일 때는 마지막 절까지 전화 재생(mark)이 끝났을 때만 전체 문장을 상대(MockShopPeer)에 전달한다.
+	if cb != nil && pm.finalChunk {
+		delivered := pm.fullText
+		if delivered == "" {
+			delivered = pm.text
+		}
+		cb(delivered)
 	}
 }
 
@@ -715,16 +806,28 @@ func (b *Bridge) handleTranslatorEvent(ev interpreter.Event) {
 		}
 		b.mu.Unlock()
 	case "tts.request":
+		finalChunk := true
+		if fc, ok := ev["final_chunk"].(bool); ok {
+			finalChunk = fc
+		}
+		text := asString(ev["text"])
+		fullText := asString(ev["full_text"])
+		if fullText == "" {
+			fullText = text
+		}
 		item := outboundSpeech{
 			segmentID:  asString(ev["segment_id"]),
 			sourceText: asString(ev["source_text"]),
-			text:       asString(ev["text"]),
+			text:       text,
+			fullText:   fullText,
 			generation: asInt(ev["generation"]),
 			sequence:   asInt(ev["sequence"]),
+			chunkIndex: asInt(ev["chunk_index"]),
+			finalChunk: finalChunk,
 		}
 		b.mu.Lock()
 		if !b.closed && item.generation == b.generation && item.text != "" {
-			if len(b.outboundQueue) >= 16 {
+			if len(b.outboundQueue) >= 32 {
 				b.mu.Unlock()
 				b.emit(interpreter.Event{"type": "recovery", "track": "user", "reason": "phone_output_capacity", "message": "전화 송출 대기열이 가득 찼습니다. 송출을 중단한 뒤 다시 말해 주세요."})
 				return
@@ -761,19 +864,6 @@ func (b *Bridge) clearOutbound(commandID string, nextGen int) {
 	sink := b.phone
 	b.mu.Unlock()
 
-	for _, pm := range cancelled {
-		ev := interpreter.Event{
-			"type":        "playback.cancelled",
-			"track":       "user",
-			"segment_id":  pm.segmentID,
-			"source_text": pm.sourceText,
-			"text":        pm.text,
-			"generation":  pm.generation,
-		}
-		b.opts.Recorder.RecordTurnEvent(ev)
-		b.emit(ev)
-	}
-
 	if sink != nil {
 		b.opts.Recorder.Log(CommLogEntry{
 			From: "phone_module", To: "phone_line", Kind: "phone.outbound.clear", Track: "user",
@@ -787,6 +877,18 @@ func (b *Bridge) clearOutbound(commandID string, nextGen int) {
 			b.stats.ClearsSent++
 			b.mu.Unlock()
 		}
+	}
+	for _, pm := range cancelled {
+		ev := interpreter.Event{
+			"type":        "playback.cancelled",
+			"track":       "user",
+			"segment_id":  pm.segmentID,
+			"source_text": pm.sourceText,
+			"text":        pm.text,
+			"generation":  pm.generation,
+		}
+		b.opts.Recorder.RecordTurnEvent(ev)
+		b.emit(ev)
 	}
 	if commandID != "" {
 		b.opts.Recorder.Log(CommLogEntry{
@@ -883,6 +985,10 @@ func (b *Bridge) deliverToPhone(synthCtx context.Context, synthCancel context.Ca
 		segmentID:  item.segmentID,
 		sourceText: item.sourceText,
 		text:       item.text,
+		fullText:   item.fullText,
+		sequence:   item.sequence,
+		chunkIndex: item.chunkIndex,
+		finalChunk: item.finalChunk,
 		done:       make(chan struct{}),
 	}
 
@@ -900,7 +1006,11 @@ func (b *Bridge) deliverToPhone(synthCtx context.Context, synthCancel context.Ca
 		"segment_id":  item.segmentID,
 		"source_text": item.sourceText,
 		"text":        item.text,
+		"full_text":   item.fullText,
 		"generation":  item.generation,
+		"sequence":    item.sequence,
+		"chunk_index": item.chunkIndex,
+		"final_chunk": item.finalChunk,
 		"mark":        markID,
 		"pcmu_bytes":  len(pcmu),
 	}
@@ -1012,27 +1122,34 @@ func cloneEventPayload(ev interpreter.Event) map[string]any {
 func summarizeTranslatorEvent(ev interpreter.Event) string {
 	kind := asString(ev["type"])
 	track := asString(ev["track"])
+	warnSuffix := ""
+	if ws, ok := ev["warnings"].([]interpreter.Warning); ok && len(ws) > 0 {
+		warnSuffix = fmt.Sprintf(" [확인 경고 %d건]", len(ws))
+	}
 	switch kind {
 	case "transcript":
-		return fmt.Sprintf("잠정 원문 (%s): %q", track, asString(ev["text"]))
+		return fmt.Sprintf("잠정 원문 (%s): %q%s", track, asString(ev["text"]), warnSuffix)
 	case "chunk.request":
 		return fmt.Sprintf("번역 시점 판단 요청 (%s): %q", track, asString(ev["text"]))
 	case "chunk.wait":
 		return fmt.Sprintf("대기 (%s, %s): %q", track, asString(ev["reason"]), asString(ev["text"]))
 	case "chunk.decision":
+		if fast, _ := ev["fast_path"].(bool); fast {
+			return fmt.Sprintf("규칙 즉시 판단=%s (%s, %s): %q", asString(ev["label"]), track, asString(ev["fast_reason"]), asString(ev["text"]))
+		}
 		return fmt.Sprintf("판단 결과=%s (%s): %q", asString(ev["label"]), track, asString(ev["text"]))
 	case "source.commit":
-		return fmt.Sprintf("원문 구간 1회 확정 (%s, through=%d): %q", track, asInt(ev["through_samples"]), asString(ev["text"]))
+		return fmt.Sprintf("원문 구간 1회 확정 (%s, through=%d): %q%s", track, asInt(ev["through_samples"]), asString(ev["text"]), warnSuffix)
 	case "caption.update":
 		tag := "확정"
 		if prov, _ := ev["provisional"].(bool); prov {
 			tag = "잠정"
 		}
-		return fmt.Sprintf("매장 한국어 자막(%s): %q", tag, asString(ev["text"]))
+		return fmt.Sprintf("매장 한국어 자막(%s): %q%s", tag, asString(ev["text"]), warnSuffix)
 	case "caption.invalidate":
 		return fmt.Sprintf("자막 무효화 (%s): %s", asString(ev["segment_id"]), asString(ev["reason"]))
 	case "tts.request":
-		return fmt.Sprintf("확정 일본어 송출 요청: %q → %q", asString(ev["source_text"]), asString(ev["text"]))
+		return fmt.Sprintf("확정 일본어 송출 요청: %q → %q%s", asString(ev["source_text"]), asString(ev["text"]), warnSuffix)
 	case "playback.clear":
 		return fmt.Sprintf("재생 중단 지시 (command=%s, next_gen=%d)", asString(ev["command_id"]), asInt(ev["next_generation"]))
 	case "audio.consume":

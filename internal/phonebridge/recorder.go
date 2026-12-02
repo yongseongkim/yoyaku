@@ -58,34 +58,36 @@ type AudioClip struct {
 
 // ConversationTurn은 메인 UI와 히스토리에서 보여 줄 화자별 원어+번역 한 턴이다.
 type ConversationTurn struct {
-	Key         string   `json:"key"`
-	Track       string   `json:"track"`
-	SegmentID   string   `json:"segment_id"`
-	Original    string   `json:"original"`
-	Translated  string   `json:"translated"`
-	Provisional bool     `json:"provisional"`
-	Status      string   `json:"status"`
-	AudioFiles  []string `json:"audio_files,omitempty"`
-	UpdatedAt   string   `json:"updated_at"`
+	Key         string                `json:"key"`
+	Track       string                `json:"track"`
+	SegmentID   string                `json:"segment_id"`
+	Original    string                `json:"original"`
+	Translated  string                `json:"translated"`
+	Provisional bool                  `json:"provisional"`
+	Status      string                `json:"status"`
+	Warnings    []interpreter.Warning `json:"warnings,omitempty"`
+	AudioFiles  []string              `json:"audio_files,omitempty"`
+	UpdatedAt   string                `json:"updated_at"`
 }
 
 // SessionMeta는 통화 세션 디렉터리(meta.json)에 저장되는 요약 정보와 대화·오디오 색인이다.
 type SessionMeta struct {
-	ID              string             `json:"id"`
-	StartedAt       string             `json:"started_at"`
-	EndedAt         string             `json:"ended_at,omitempty"`
-	Status          string             `json:"status"`
-	Model           string             `json:"model"`
-	MockShopEnabled bool               `json:"mock_shop_enabled"`
-	ShopScenario    string             `json:"shop_scenario"`
-	ShopSituation   string             `json:"shop_situation"`
-	LogPath         string             `json:"log_path"`
-	Stats           BridgeStats        `json:"stats"`
-	LogCount        int64              `json:"log_count"`
-	AudioCount      int                `json:"audio_count"`
-	TurnCount       int                `json:"turn_count"`
-	Turns           []ConversationTurn `json:"turns,omitempty"`
-	AudioFiles      []AudioClip        `json:"audio_files,omitempty"`
+	ID                 string              `json:"id"`
+	StartedAt          string              `json:"started_at"`
+	EndedAt            string              `json:"ended_at,omitempty"`
+	Status             string              `json:"status"`
+	Model              string              `json:"model"`
+	MockShopEnabled    bool                `json:"mock_shop_enabled"`
+	ShopScenario       string              `json:"shop_scenario"`
+	ShopSituation      string              `json:"shop_situation"`
+	LogPath            string              `json:"log_path"`
+	Stats              BridgeStats         `json:"stats"`
+	LogCount           int64               `json:"log_count"`
+	AudioCount         int                 `json:"audio_count"`
+	TurnCount          int                 `json:"turn_count"`
+	Turns              []ConversationTurn  `json:"turns,omitempty"`
+	AudioFiles         []AudioClip         `json:"audio_files,omitempty"`
+	ReservationSummary *ReservationSummary `json:"reservation_summary,omitempty"`
 }
 
 type SessionDetail struct {
@@ -501,19 +503,47 @@ func (r *SessionRecorder) RecordTurnEvent(ev interpreter.Event) {
 		if src := asString(ev["source_text"]); src != "" {
 			turn.Original = src
 		}
-		turn.Translated = asString(ev["text"])
-		turn.Provisional = false
-		turn.Status = "8 kHz PCMU 합성·송출 대기"
+		if full := asString(ev["full_text"]); full != "" {
+			turn.Translated = full
+		} else {
+			turn.Translated = asString(ev["text"])
+		}
+		finalChunk := true
+		if fc, ok := ev["final_chunk"].(bool); ok {
+			finalChunk = fc
+		}
+		turn.Provisional = !finalChunk
+		if !finalChunk {
+			turn.Status = "절 단위 조기 송출 중 (스트리밍)"
+		} else {
+			turn.Status = "8 kHz PCMU 합성·송출 대기"
+		}
 		dirty = true
 	case "playback.started":
+		if full := asString(ev["full_text"]); full != "" {
+			turn.Translated = full
+		}
 		turn.Status = fmt.Sprintf("전화 회선 송출 중 (%dB PCMU)", asInt(ev["pcmu_bytes"]))
 		dirty = true
 	case "playback.completed":
-		turn.Status = "매장 전달 완료 (mark 확인)"
+		if fc, ok := ev["final_chunk"].(bool); ok && !fc {
+			turn.Status = "앞 절 송출 완료 · 이어서 송출 중"
+		} else {
+			turn.Status = "매장 전달 완료 (mark 확인)"
+		}
 		dirty = true
 	case "playback.cancelled":
 		turn.Status = "송출 중단됨 (clear)"
 		dirty = true
+	}
+	if warnings := extractEventWarnings(ev["warnings"]); len(warnings) > 0 {
+		turn.Warnings = warnings
+		dirty = true
+	} else if kind == "caption.update" || kind == "tts.request" {
+		if len(turn.Warnings) > 0 {
+			turn.Warnings = nil
+			dirty = true
+		}
 	}
 	if dirty {
 		turn.UpdatedAt = time.Now().Format(time.RFC3339Nano)
@@ -521,6 +551,31 @@ func (r *SessionRecorder) RecordTurnEvent(ev interpreter.Event) {
 		r.writeMetaLocked()
 	}
 	r.mu.Unlock()
+}
+
+func extractEventWarnings(v any) []interpreter.Warning {
+	if v == nil {
+		return nil
+	}
+	if ws, ok := v.([]interpreter.Warning); ok {
+		return append([]interpreter.Warning(nil), ws...)
+	}
+	return nil
+}
+
+// SetReservationSummary는 유휴 시점에 추출된 최신 예약 정보 메모를 세션 메타에 저장한다.
+func (r *SessionRecorder) SetReservationSummary(summary ReservationSummary) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finalized {
+		return
+	}
+	copied := summary
+	r.meta.ReservationSummary = &copied
+	r.writeMetaLocked()
 }
 
 func (r *SessionRecorder) Snapshot(stats BridgeStats) (SessionMeta, []CommLogEntry) {

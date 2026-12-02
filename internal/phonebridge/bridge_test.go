@@ -626,3 +626,203 @@ func TestServerSingleNodeHTTPAndSSEWithMockShopEndToEnd(t *testing.T) {
 		t.Fatalf("expected 404 for invalid audio filename, got %d", badResp.StatusCode)
 	}
 }
+
+func TestReservationTrackerDefersWhenBusyAndPersistsSummaryAndWarnings(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	rec, err := NewSessionRecorder(t.TempDir(), "", SessionMeta{ID: "call-20261130-summary01", Model: "gemma26b"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Finalize("completed", BridgeStats{})
+
+	// 경고 이벤트가 세션 메타의 턴에 저장되는지 확인한다.
+	rec.RecordTurnEvent(interpreter.Event{
+		"type":        "tts.request",
+		"track":       "user",
+		"segment_id":  "user-1",
+		"source_text": "14일이 아니라 24일입니다.",
+		"text":        "24日ではなく24日です。",
+		"warnings": []interpreter.Warning{{
+			Code:     "number_mismatch",
+			Severity: "warn",
+			Message:  "원문의 숫자(14)가 번역에서 빠지거나 바뀌었을 수 있습니다. 원문을 확인해 주세요.",
+		}},
+	})
+
+	var calls atomic.Int64
+	gotEv := make(chan interpreter.Event, 4)
+	tracker := NewReservationTracker(ctx, "gemma26b", ReservationSummarizerFunc(func(_ context.Context, turns []interpreter.Turn, _ string) (ReservationSummary, error) {
+		if calls.Add(1) == 1 {
+			return ReservationSummary{}, interpreter.ErrDeferred
+		}
+		return ReservationSummary{
+			Status:    "requested",
+			Date:      "11월 24일",
+			PartySize: "4명",
+			Name:      "강유리",
+		}, nil
+	}), 10*time.Millisecond, rec, func(ev interpreter.Event) {
+		gotEv <- ev
+	})
+	tracker.retryDelay = 15 * time.Millisecond
+	defer tracker.Close()
+
+	tracker.RecordEvent(interpreter.Event{"type": "source.commit", "track": "shop", "window_id": "shop-1", "text": "何名様でしょうか。"})
+	tracker.RecordEvent(interpreter.Event{"type": "source.commit", "track": "user", "window_id": "user-1", "text": "11월 24일 네 명, 강유리입니다."})
+
+	select {
+	case ev := <-gotEv:
+		if ev["type"] != "reservation.summary" {
+			t.Fatalf("unexpected event: %#v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reservation.summary after ErrDeferred retry")
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("expected retry after ErrDeferred, calls=%d", calls.Load())
+	}
+
+	meta, _ := rec.Snapshot(BridgeStats{})
+	if meta.ReservationSummary == nil || meta.ReservationSummary.Status != "requested" || meta.ReservationSummary.Date != "11월 24일" || meta.ReservationSummary.PartySize != "4명" {
+		t.Fatalf("reservation summary not persisted: %+v", meta.ReservationSummary)
+	}
+	if len(meta.Turns) != 1 || len(meta.Turns[0].Warnings) != 1 || meta.Turns[0].Warnings[0].Code != "number_mismatch" {
+		t.Fatalf("turn warnings not persisted: %+v", meta.Turns)
+	}
+}
+
+type streamingPhoneTranslatorBackend struct {
+	textOnlyInterpreterBackend
+	stream func(context.Context, interpreter.TranslationInput, string, func(string)) (interpreter.Result, error)
+}
+
+func (b *streamingPhoneTranslatorBackend) TranslateStream(ctx context.Context, in interpreter.TranslationInput, model string, onDelta func(string)) (interpreter.Result, error) {
+	return b.stream(ctx, in, model, onDelta)
+}
+
+func TestMultiChunkStreamingTTSCallsOnPhoneDeliveredOnceAndAutoBargeInPreservesAudio(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var clock atomic.Int64
+	backend := &streamingPhoneTranslatorBackend{
+		stream: func(_ context.Context, in interpreter.TranslationInput, _ string, onDelta func(string)) (interpreter.Result, error) {
+			if strings.Contains(in.Text, "카운터") {
+				onDelta("11月14日の19時に2名で予約したいのですが。")
+				onDelta("席はカウンターでお願いします。")
+				return interpreter.Result{Text: "11月14日の19時に2名で予約したいのですが。席はカウンターでお願いします。"}, nil
+			}
+			onDelta("4名です。")
+			return interpreter.Result{Text: "4名です。"}, nil
+		},
+	}
+	opts := interpreter.LowLatencyOptions()
+	opts.Now = func() time.Time { return time.UnixMilli(clock.Load()) }
+	session := interpreter.New(ctx, backend, "gemma26b", opts)
+
+	var sttIdx atomic.Int64
+	stt := TranscriberFunc(func(_ context.Context, wav []byte, lang string, _ bool) (interpreter.Recognition, error) {
+		sec := float64(len(wav)-44) / 32000.0
+		text := "11월 14일 19시에 2명 예약하고 싶어요. 자리는 카운터로 부탁해요."
+		if sttIdx.Load() >= 1 {
+			text = "아니, 4명이요."
+		}
+		return interpreter.Recognition{
+			Text:  text,
+			Words: []interpreter.Word{{Word: text, Start: 0, End: math.Min(sec, 0.4)}},
+		}, nil
+	})
+	synth := SynthesizerFunc(func(context.Context, string) ([]byte, error) { return toneWAV(0.25), nil })
+
+	var delivered []string
+	var deliveredMu sync.Mutex
+	bridge := NewBridge(ctx, session, stt, synth, BridgeOptions{
+		SilenceTick: -1,
+		AutoBargeIn: true,
+		BargeInMS:   200,
+		OnPhoneDelivered: func(ja string) {
+			deliveredMu.Lock()
+			delivered = append(delivered, ja)
+			deliveredMu.Unlock()
+		},
+	})
+	defer bridge.Close()
+
+	sink := newMockPhoneSink()
+	bridge.AttachPhone(sink)
+
+	// 1) 다문장 발화를 절 단위 스트리밍 TTS로 송출 -> 2개의 mark가 순차 전달되지만
+	//    OnPhoneDelivered는 마지막 절(final_chunk=true) 완료 시 전체 문장으로 딱 1회만 호출되어야 한다.
+	wav := toneWAV(0.6)
+	if err := bridge.SendUserAudio(interpreter.Audio{Track: "user", WindowID: "user-1", Sequence: 1, Samples: 9600, QuietMS: 520}, wav); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, bridge.Events(), "audio.processed", func(e interpreter.Event) bool { return e["sequence"] == int64(1) })
+	clock.Add(400)
+	if err := bridge.SendUserAudio(interpreter.Audio{Track: "user", WindowID: "user-1", Sequence: 2, Samples: 9600, QuietMS: 520}, wav); err != nil {
+		t.Fatal(err)
+	}
+
+	mark1 := <-sink.markCh
+	bridge.HandlePhoneMark(mark1)
+	comp1 := waitEvent(t, bridge.Events(), "playback.completed", nil)
+	if comp1["final_chunk"] != false {
+		t.Fatalf("expected non-final chunk 0 completion, got %#v", comp1)
+	}
+	deliveredMu.Lock()
+	if len(delivered) != 0 {
+		t.Fatalf("OnPhoneDelivered fired prematurely on non-final chunk: %v", delivered)
+	}
+	deliveredMu.Unlock()
+
+	mark2 := <-sink.markCh
+	if mark1 == mark2 {
+		t.Fatalf("multi-chunk marks collided: %s", mark1)
+	}
+	bridge.HandlePhoneMark(mark2)
+	comp2 := waitEvent(t, bridge.Events(), "playback.completed", nil)
+	if comp2["final_chunk"] != true {
+		t.Fatalf("expected final chunk completion, got %#v", comp2)
+	}
+	deliveredMu.Lock()
+	if len(delivered) != 1 || delivered[0] != "11月14日の19時に2名で予約したいのですが。席はカウンターでお願いします。" {
+		t.Fatalf("unexpected OnPhoneDelivered calls: %v", delivered)
+	}
+	deliveredMu.Unlock()
+
+	// 2) 다음 발화 송출 도중 사용자가 말을 시작하면 AutoBargeIn이 clear를 보내고 앞부분 오디오를 버리지 않는다.
+	if err := bridge.SendUserAudio(interpreter.Audio{Track: "user", WindowID: "user-2", Sequence: 1, Samples: 9600, QuietMS: 520}, wav); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, bridge.Events(), "audio.processed", func(e interpreter.Event) bool { return e["window_id"] == "user-2" && e["sequence"] == int64(1) })
+	clock.Add(400)
+	if err := bridge.SendUserAudio(interpreter.Audio{Track: "user", WindowID: "user-2", Sequence: 2, Samples: 9600, QuietMS: 520}, wav); err != nil {
+		t.Fatal(err)
+	}
+	<-sink.markCh // 재생 중(pendingMarks 활성) 상태
+
+	sttIdx.Store(1)
+	voiceFrame := make([]float32, 1600) // 100 ms, RMS ~0.18 (>= 0.022)
+	for i := range voiceFrame {
+		voiceFrame[i] = float32(math.Sin(2*math.Pi*600*float64(i)/16000)) * 0.25
+	}
+	for i := 0; i < 3; i++ { // 300 ms >= BargeInMS(200 ms)
+		if err := bridge.FeedUserPCM(voiceFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitEvent(t, bridge.Events(), "playback.cancelled", nil)
+	stats := bridge.Stats()
+	if stats.BargeIns < 1 || stats.ClearsSent < 1 {
+		t.Fatalf("auto barge-in did not trigger clear: %+v", stats)
+	}
+	// 바지인 직후에도 방금 입력한 새 음성 프레임이 userBuf에 남아 있어야 한다.
+	bridge.mu.Lock()
+	hasAudio := bridge.userBuf.HasAudio()
+	bridge.mu.Unlock()
+	if !hasAudio {
+		t.Fatal("auto barge-in discarded new user speech frames")
+	}
+}

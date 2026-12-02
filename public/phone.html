@@ -66,6 +66,7 @@
             <label class="checkbox"><input id="mock-shop-enabled" type="checkbox" checked> 로컬 LLM 모의 매장 직원 자동 응답 (Twilio 대체 Mock)</label>
             <label class="checkbox"><input id="auto-greeting" type="checkbox" checked> 통화 시작 시 매장 첫 인사 8 kHz 송출</label>
             <label class="checkbox"><input id="use-mic" type="checkbox" checked> 통화 중 한국어 마이크 사용</label>
+            <label class="checkbox"><input id="auto-barge-in" type="checkbox" checked> 말하기 시작하면 일본어 송출 자동 중단 (자동 끼어들기 · 이어폰 권장)</label>
           </div>
           <div class="field">
             <label for="shop-scenario">가상 매장 상황 프리셋</label>
@@ -123,6 +124,15 @@
       <div id="main-workspace" class="main-workspace">
         <!-- 좌측(또는 단독): 메인 양측 원어 + 번역 대화 -->
         <div class="main-chat-col">
+          <section id="reservation-summary-card" class="reservation-summary-card" aria-label="실시간 예약 정보 메모" hidden>
+            <div class="summary-head">
+              <h2>실시간 예약 정보 메모</h2>
+              <span id="summary-status-badge" class="summary-badge status-unconfirmed">미확정</span>
+              <span class="summary-disclaimer">참고용 자동 정리 · 예약 확정 여부는 직접 확인하세요</span>
+            </div>
+            <dl id="summary-grid" class="summary-grid"></dl>
+          </section>
+
           <div class="practice">
             <div class="practice-heading">
               <h2>실시간 통화 대화 (원어 + 번역)</h2>

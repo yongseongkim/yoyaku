@@ -452,7 +452,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	defer conn.CloseNow()
-	session := interpreter.New(ctx, s.client, *h.Model, interpreter.Options{})
+	session := interpreter.New(ctx, s.client, *h.Model, interpreter.LowLatencyOptions())
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -513,7 +513,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		} else {
 			switch message.Type {
 			case "user.stop_output":
-				err = session.StopOutput(message.CommandID)
+				err = session.StopOutputWithReason(message.CommandID, message.Reason)
 			case "playback.cleared":
 				session.Cleared(message.CommandID)
 				err = nil

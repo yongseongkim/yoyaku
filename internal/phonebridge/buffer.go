@@ -18,11 +18,13 @@ type AudioWindow struct {
 	Quiet bool
 }
 
-// BufferOptions는 연속 오디오 누적 버퍼의 임계값이다. 0 이하 필드는 continuous-audio.js와 같은 기본값을 쓴다.
+// BufferOptions는 연속 오디오 누적 버퍼의 임계값이다. 0 이하 필드는 continuous-audio.js와 같은 저지연 기본값을 쓴다.
 type BufferOptions struct {
-	VADThreshold float64
-	IntervalMS   int
-	MaxMS        int
+	VADThreshold   float64
+	IntervalMS     int
+	MinAudioMS     int
+	QuietConfirmMS int
+	MaxMS          int
 }
 
 func (o BufferOptions) defaults() BufferOptions {
@@ -30,7 +32,13 @@ func (o BufferOptions) defaults() BufferOptions {
 		o.VADThreshold = 0.012
 	}
 	if o.IntervalMS <= 0 {
-		o.IntervalMS = 900
+		o.IntervalMS = 350
+	}
+	if o.MinAudioMS <= 0 {
+		o.MinAudioMS = 450
+	}
+	if o.QuietConfirmMS <= 0 {
+		o.QuietConfirmMS = 500
 	}
 	if o.MaxMS <= 0 {
 		o.MaxMS = 20000
@@ -126,17 +134,22 @@ func (b *StreamBuffer) Add(samples []float32) (*AudioWindow, error) {
 }
 
 func (b *StreamBuffer) pump() *AudioWindow {
-	if b.closed || b.inFlight != nil || float64(b.frames)/16000.0 < 0.9 || b.voicedMS < 120 || b.clockMS-b.lastSentMS < float64(b.opts.IntervalMS) {
+	minFrames := b.opts.MinAudioMS * 16
+	if minFrames < 4800 {
+		minFrames = 4800
+	}
+	if b.closed || b.inFlight != nil || b.frames < minFrames || b.voicedMS < 120 || b.clockMS-b.lastSentMS < float64(b.opts.IntervalMS) {
 		return nil
 	}
 	quiet := 0.0
 	if b.hasVoice {
 		quiet = b.clockMS - b.lastVoiceMS
 	}
-	if quiet >= 900 && b.confirmations >= 2 {
+	quietThreshold := float64(b.opts.QuietConfirmMS)
+	if quiet >= quietThreshold && b.confirmations >= 2 {
 		return nil
 	}
-	if quiet >= 900 {
+	if quiet >= quietThreshold {
 		b.confirmations++
 	}
 	flat := make([]float32, 0, b.frames)
@@ -162,7 +175,7 @@ func (b *StreamBuffer) pump() *AudioWindow {
 			QuietMS:  qms,
 		},
 		WAV:   wav,
-		Quiet: quiet >= 900,
+		Quiet: quiet >= quietThreshold,
 	}
 	b.inFlight = w
 	b.lastSentMS = b.clockMS
@@ -218,6 +231,19 @@ func (b *StreamBuffer) Consume(windowID string, throughSamples int) *AudioWindow
 		b.hasVoice = false
 	}
 	return b.pump()
+}
+
+// ReopenWindow는 자동 끼어들기(barge-in)로 이전 윈도우가 중단됐을 때,
+// 이미 쌓여 있는 새 발화 앞부분 오디오를 버리지 않고 다음 윈도우 번호로 이어서 전송할 수 있게 한다.
+func (b *StreamBuffer) ReopenWindow() {
+	if b.sequence == 0 && b.inFlight == nil {
+		return
+	}
+	b.counter++
+	b.sequence = 0
+	b.inFlight = nil
+	b.confirmations = 0
+	b.lastSentMS = math.Inf(-1)
 }
 
 // Discard는 아직 덜어내지 않은 윈도우를 비우고 다음 윈도우 번호로 넘어간다.

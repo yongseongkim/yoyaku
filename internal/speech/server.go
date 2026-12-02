@@ -22,7 +22,10 @@ type Server struct {
 
 func New(r Recognizer) *Server { return &Server{r, make(chan struct{}, 1)} }
 
-var prompts = map[string]string{"ko": "음식점 예약 전화입니다. 예약, 날짜, 시간, 인원, 성함, 변경, 취소 수수료, 알레르기.", "ja": "飲食店への予約の電話です。予約、何名様、日時、人数、お名前、満席、変更、キャンセル料、アレルギー。"}
+var prompts = map[string]string{
+	"ko": "음식점 예약 전화입니다. 예약, 가예약, 대기, 날짜, 시간, 인원, 어른, 아이, 카운터, 테이블, 성함, 변경, 취소 수수료, 알레르기, 아니라, 말고.",
+	"ja": "飲食店への予約の電話です。予約、仮予約、キャンセル待ち、何名様、大人、子供、カウンター、テーブル、日時、人数、お名前、満席、変更、キャンセル料、アレルギー、ではなく。",
+}
 
 // 짧은 녹음에 예약 어휘를 힌트로 주면 실제로 하지 않은 말까지 그 어휘로 인식할 수 있다.
 func hint(language string, samples int) string {
@@ -43,7 +46,7 @@ func fail(w http.ResponseWriter, status int, text string) {
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/health" {
-		reply(w, 200, map[string]any{"ready": true, "local": true, "engine": "go+whisper.cpp", "languages": []string{"ko", "ja"}, "incremental_windows": true, "native_streaming": false, "prompt_version": "reservation-asr-v2-native", "model": "whisper.cpp-small"})
+		reply(w, 200, map[string]any{"ready": true, "local": true, "engine": "go+whisper.cpp", "languages": []string{"ko", "ja"}, "incremental_windows": true, "native_streaming": false, "prompt_version": "reservation-asr-v3-native", "model": "whisper.cpp-small"})
 		return
 	}
 	if r.Method != "POST" || r.URL.Path != "/transcribe" {

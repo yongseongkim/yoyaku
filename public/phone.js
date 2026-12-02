@@ -14,6 +14,24 @@ const MODULES = [
 ];
 const MODULE_LABEL = Object.fromEntries(MODULES.map(m => [m.id, m.label]));
 const DEBUG_PREF_KEY = 'yoyaku.phone.debug_enabled';
+const SUMMARY_STATUS_LABELS = {
+  unconfirmed: '미확정',
+  requested: '요청 중',
+  waitlist: '대기 · 가예약',
+  confirmed_by_shop: '가게 확정 언급',
+  cancelled: '취소 · 불가',
+};
+const SUMMARY_FIELDS = [
+  ['date', '날짜', true],
+  ['time', '시간', true],
+  ['party_size', '인원', true],
+  ['seating', '좌석', true],
+  ['name', '성함', true],
+  ['phone', '연락처', false],
+  ['allergies', '알레르기 · 요청', false],
+  ['cancellation_policy', '취소 규정', false],
+  ['notes', '메모', false],
+];
 
 let call = null;
 let lastCallId = null;
@@ -28,6 +46,9 @@ let managedModels = false;
 let modelSwitching = false;
 let stopSeq = 0;
 let busy = false;
+let userTranslating = false;
+let activeOutboundSeqs = new Set();
+let bargeInInFlight = false;
 
 let turnMap = new Map();
 let debugLogs = [];
@@ -372,6 +393,19 @@ function buildTurnElement(turn, callId) {
   grid.append(origBox, trBox);
   article.append(header, grid);
 
+  if (Array.isArray(turn.warnings) && turn.warnings.length > 0) {
+    const warnList = document.createElement('div');
+    warnList.className = 'turn-warnings';
+    for (const w of turn.warnings) {
+      if (!w?.message) continue;
+      const item = document.createElement('div');
+      item.className = 'turn-warning-item';
+      item.textContent = `⚠ ${w.message}`;
+      warnList.append(item);
+    }
+    if (warnList.childElementCount > 0) article.append(warnList);
+  }
+
   if (callId && Array.isArray(turn.audio_files) && turn.audio_files.length > 0) {
     const audioRow = document.createElement('div');
     audioRow.className = 'turn-audio-row';
@@ -406,6 +440,7 @@ function getOrCreateTurn(track, segId) {
       provisional: true,
       status: '인식 대기',
       stateTone: 'pending',
+      warnings: [],
       audio_files: [],
       el: null,
     });
@@ -425,6 +460,39 @@ function renderTurn(turn) {
   turn.el = nextEl;
   $('badge-turns').textContent = String(turnMap.size);
   container.scrollTop = container.scrollHeight;
+}
+
+function buildSummaryGridItems(summary) {
+  const nodes = [];
+  for (const [key, label, alwaysShow] of SUMMARY_FIELDS) {
+    const val = (summary?.[key] || '').trim();
+    if (!val && !alwaysShow) continue;
+    const box = document.createElement('div');
+    box.className = 'summary-field';
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = val || '—';
+    if (!val) dd.className = 'empty-val';
+    box.append(dt, dd);
+    nodes.push(box);
+  }
+  return nodes;
+}
+
+function renderLiveSummary(summary) {
+  const card = $('reservation-summary-card');
+  if (!summary) {
+    card.hidden = true;
+    $('summary-grid').replaceChildren();
+    return;
+  }
+  const status = SUMMARY_STATUS_LABELS[summary.status] ? summary.status : 'unconfirmed';
+  const badge = $('summary-status-badge');
+  badge.className = `summary-badge status-${status}`;
+  badge.textContent = SUMMARY_STATUS_LABELS[status];
+  $('summary-grid').replaceChildren(...buildSummaryGridItems(summary));
+  card.hidden = false;
 }
 
 function attachAudioToTurn(turn, filename) {
@@ -783,7 +851,26 @@ function renderHistoryDetail(detail) {
   }
   frag.append(wavSec);
 
-  // 2) 대화 기록 (원어 + 번역)
+  // 2) 예약 정보 메모 (최종 요약이 있으면 표시)
+  if (meta.reservation_summary) {
+    const sumSec = document.createElement('section');
+    sumSec.className = 'history-section';
+    const status = SUMMARY_STATUS_LABELS[meta.reservation_summary.status] ? meta.reservation_summary.status : 'unconfirmed';
+    const sumH3 = document.createElement('h3');
+    const sumTitle = document.createElement('span');
+    sumTitle.textContent = '예약 정보 메모 (참고용 요약)';
+    const sumBadge = document.createElement('span');
+    sumBadge.className = `summary-badge status-${status}`;
+    sumBadge.textContent = SUMMARY_STATUS_LABELS[status];
+    sumH3.append(sumTitle, sumBadge);
+    const dl = document.createElement('dl');
+    dl.className = 'summary-grid';
+    dl.append(...buildSummaryGridItems(meta.reservation_summary));
+    sumSec.append(sumH3, dl);
+    frag.append(sumSec);
+  }
+
+  // 3) 대화 기록 (원어 + 번역)
   const turnSec = document.createElement('section');
   turnSec.className = 'history-section';
   const turnH3 = document.createElement('h3');
@@ -925,7 +1012,8 @@ function renderStats(info) {
   if (!info) return;
   const s = info.stats || {};
   const shopLabel = info.mock_shop_enabled ? `모의 매장(${info.shop_scenario})` : '수동 주입';
-  $('phone-telemetry').textContent = `상대: ${shopLabel} · 수신 ${s.inbound_frames ?? 0}F · 송신 ${s.outbound_frames ?? 0}F · mark ${s.marks_completed ?? 0}/${s.marks_sent ?? 0} · clear ${s.clears_sent ?? 0}`;
+  const bargeTag = s.barge_ins ? ` · 끼어들기 ${s.barge_ins}` : '';
+  $('phone-telemetry').textContent = `상대: ${shopLabel} · 수신 ${s.inbound_frames ?? 0}F · 송신 ${s.outbound_frames ?? 0}F · mark ${s.marks_completed ?? 0}/${s.marks_sent ?? 0} · clear ${s.clears_sent ?? 0}${bargeTag}`;
   if (info.log_path) {
     $('phone-log-path').textContent = info.log_path;
     $('phone-log-path').hidden = !isDebugEnabled();
@@ -966,12 +1054,20 @@ function handleEvent(ev) {
         t.provisional = Boolean(saved.provisional);
         t.status = saved.status || '';
         t.stateTone = t.provisional ? 'pending' : 'done';
+        t.warnings = Array.isArray(saved.warnings) ? saved.warnings : [];
         if (Array.isArray(saved.audio_files)) {
           for (const f of saved.audio_files) attachAudioToTurn(t, f);
         }
         renderTurn(t);
       }
     }
+    if (ev.meta?.reservation_summary) {
+      renderLiveSummary(ev.meta.reservation_summary);
+    }
+    return;
+  }
+  if (ev.type === 'reservation.summary' && ev.summary) {
+    renderLiveSummary(ev.summary);
     return;
   }
   if (ev.type === 'debug.log' && ev.entry) {
@@ -999,16 +1095,38 @@ function handleEvent(ev) {
   if (ev.type === 'phone.attached') { setStatus('전화 회선 연결됨', 'live'); pollStats(); return; }
   if (ev.type === 'phone.detached') { setStatus('전화 회선 분리됨', 'warn'); pollStats(); return; }
   if (ev.type === 'phone.status') { setStatus(`통화 상태: ${ev.status}`); pollStats(); return; }
-  if (ev.type === 'recovery') { showError(ev.message ?? '통역 복구 안내가 도착했습니다.'); return; }
+  if (ev.type === 'recovery') {
+    if (ev.track === 'user') {
+      userTranslating = false;
+      activeOutboundSeqs.clear();
+    }
+    showError(ev.message ?? '통역 복구 안내가 도착했습니다.');
+    return;
+  }
   if (ev.type === 'error') { cleanup(ev.message || '전화 브리지 오류가 발생했습니다.'); return; }
+  if (ev.type === 'playback.clear') {
+    userTranslating = false;
+    activeOutboundSeqs.clear();
+    if (ev.reason === 'barge_in') {
+      setStatus('자동 끼어들기 · 이전 일본어 송출 중단 후 새 발화 듣는 중', 'live');
+    }
+    return;
+  }
   if (ev.type === 'chunk.wait') { setStatus(ev.reason === 'meaning_incomplete' ? '뒷말을 기다리고 있어요 (W)' : '원문 안정화 확인 중', 'live'); return; }
-  if (ev.type === 'chunk.decision') { setStatus(`${ev.track === 'shop' ? '매장 일본어' : '내 한국어'} 판단: ${ev.label === 'R' ? '의미 완결 (R)' : '계속 듣기 (W)'}`, 'live'); return; }
+  if (ev.type === 'chunk.decision') {
+    const fastTag = ev.fast_path ? ' · 규칙 즉시' : '';
+    setStatus(`${ev.track === 'shop' ? '매장 일본어' : '내 한국어'} 판단: ${ev.label === 'R' ? '의미 완결 (R)' : '계속 듣기 (W)'}${fastTag}`, 'live');
+    return;
+  }
 
   if (ev.type === 'transcript' || ev.type === 'source.commit') {
     const turn = getOrCreateTurn(ev.track, ev.window_id);
     turn.original = ev.text || turn.original;
     if (ev.audio_file) attachAudioToTurn(turn, ev.audio_file);
+    if (Array.isArray(ev.warnings)) turn.warnings = ev.warnings;
+    else if (ev.type === 'transcript') turn.warnings = [];
     if (ev.type === 'source.commit') {
+      if (ev.track === 'user') userTranslating = true;
       turn.status = '안정된 의미 구간 확정 (R)';
       turn.stateTone = 'pending';
     } else {
@@ -1020,6 +1138,7 @@ function handleEvent(ev) {
     const turn = getOrCreateTurn('shop', ev.segment_id);
     turn.translated = ev.text || '';
     turn.provisional = Boolean(ev.provisional);
+    turn.warnings = Array.isArray(ev.warnings) ? ev.warnings : [];
     turn.status = ev.provisional ? '잠정 한국어 번역 (수정 가능)' : '확정 한국어 번역';
     turn.stateTone = ev.provisional ? 'pending' : 'done';
     renderTurn(turn);
@@ -1027,35 +1146,46 @@ function handleEvent(ev) {
     const turn = getOrCreateTurn('shop', ev.segment_id);
     turn.translated = '원문 수정 · 다시 번역 중…';
     turn.provisional = true;
+    turn.warnings = [];
     turn.status = '원문 수정 · 재번역';
     turn.stateTone = 'pending';
     renderTurn(turn);
   } else if (ev.type === 'tts.request') {
     const turn = getOrCreateTurn('user', ev.segment_id);
     if (ev.source_text) turn.original = ev.source_text;
-    turn.translated = ev.text || '';
-    turn.provisional = false;
-    turn.status = '8 kHz PCMU 합성·송출 대기';
+    turn.translated = ev.full_text || ev.text || turn.translated;
+    const isFinal = ev.final_chunk !== false;
+    if (ev.sequence !== undefined && ev.sequence !== null) activeOutboundSeqs.add(ev.sequence);
+    if (isFinal) userTranslating = false;
+    turn.provisional = !isFinal;
+    if (Array.isArray(ev.warnings)) turn.warnings = ev.warnings;
+    else if (isFinal) turn.warnings = [];
+    turn.status = isFinal ? '8 kHz PCMU 합성·송출 대기' : '절 단위 조기 송출 중 (스트리밍)';
     turn.stateTone = 'pending';
     renderTurn(turn);
   } else if (ev.type === 'playback.started') {
     const turn = getOrCreateTurn('user', ev.segment_id);
     if (ev.source_text) turn.original = ev.source_text;
-    if (ev.text) turn.translated = ev.text;
+    if (ev.full_text) turn.translated = ev.full_text;
+    else if (ev.text && !turn.translated) turn.translated = ev.text;
     if (ev.audio_file) attachAudioToTurn(turn, ev.audio_file);
-    turn.provisional = false;
+    turn.provisional = ev.final_chunk === false;
     turn.status = `전화 회선으로 송출 중 (${ev.pcmu_bytes ?? 0}B PCMU)`;
     turn.stateTone = 'pending';
     renderTurn(turn);
   } else if (ev.type === 'playback.completed') {
     const turn = getOrCreateTurn('user', ev.segment_id);
-    turn.provisional = false;
-    turn.status = '매장에 전달 완료 (mark 확인)';
-    turn.stateTone = 'done';
+    if (ev.sequence !== undefined && ev.sequence !== null) activeOutboundSeqs.delete(ev.sequence);
+    const isFinal = ev.final_chunk !== false;
+    turn.provisional = !isFinal;
+    turn.status = isFinal ? '매장에 전달 완료 (mark 확인)' : '앞 절 전달 완료 · 다음 절 송출 중';
+    turn.stateTone = isFinal ? 'done' : 'pending';
     renderTurn(turn);
     pollStats();
   } else if (ev.type === 'playback.cancelled') {
     const turn = getOrCreateTurn('user', ev.segment_id);
+    userTranslating = false;
+    activeOutboundSeqs.clear();
     turn.provisional = false;
     turn.status = '일본어 송출 중단됨 (clear)';
     turn.stateTone = 'cancelled';
@@ -1110,6 +1240,7 @@ async function startCall() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         auto_greeting: $('auto-greeting').checked,
+        auto_barge_in: $('auto-barge-in').checked,
         mock_shop_enabled: $('mock-shop-enabled').checked,
         shop_scenario: $('shop-scenario').value,
         shop_situation: $('shop-situation').value,
@@ -1122,6 +1253,9 @@ async function startCall() {
     }
     call = data;
     lastCallId = data.id;
+    userTranslating = false;
+    activeOutboundSeqs.clear();
+    bargeInInFlight = false;
     turnMap.clear();
     debugLogs = [];
     debugSeenSeq.clear();
@@ -1129,6 +1263,7 @@ async function startCall() {
     $('badge-turns').textContent = '0';
     $('badge-logs').textContent = '0';
     $('phone-conversation').replaceChildren();
+    renderLiveSummary(null);
     renderDebugLogs();
     renderStats(call);
 
@@ -1143,6 +1278,8 @@ async function startCall() {
         track: 'user',
         onError: msg => cleanup(msg),
         onLevel: level => { $('phone-user-level').style.width = `${Math.round(level * 100)}%`; },
+        shouldBargeIn: () => Boolean(call) && call.id === activeId && $('auto-barge-in').checked && !bargeInInFlight && (userTranslating || activeOutboundSeqs.size > 0),
+        onBargeIn: () => triggerAutoBargeIn(activeId),
         onWindow: (meta, wav) => {
           if (!call || call.id !== activeId) return;
           sendMicWindow(activeId, meta, wav).catch(err => { if (call?.id === activeId) showError(err.message); });
@@ -1160,14 +1297,37 @@ async function startCall() {
   }
 }
 
+async function triggerAutoBargeIn(activeId) {
+  if (!call || call.id !== activeId || bargeInInFlight) return;
+  bargeInInFlight = true;
+  userTranslating = false;
+  activeOutboundSeqs.clear();
+  // /stop이 서버에 반영되기 전에 새 윈도우가 먼저 도착하지 않도록 잠시만 전송을 보류한다(앞부분 음성은 유지).
+  micCapture?.buffer.pauseSending();
+  setStatus('자동 끼어들기 · 이전 일본어 송출 중단 중…', 'live');
+  try {
+    const command_id = `phone-barge-${++stopSeq}`;
+    await fetch(`/api/phone/calls/${activeId}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command_id, reason: 'barge_in' }),
+    });
+  } catch {} finally {
+    bargeInInFlight = false;
+    if (call?.id === activeId) micCapture?.buffer.resumeSending();
+  }
+}
+
 async function stopOutput() {
   if (!call) return;
+  userTranslating = false;
+  activeOutboundSeqs.clear();
   micCapture?.buffer.discard();
   const command_id = `phone-stop-${++stopSeq}`;
   const res = await fetch(`/api/phone/calls/${call.id}/stop`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command_id }),
+    body: JSON.stringify({ command_id, reason: 'user_requested' }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -1197,6 +1357,9 @@ async function cleanup(message = '') {
   clearInterval(statsTimer);
   statsTimer = null;
   call = null;
+  userTranslating = false;
+  activeOutboundSeqs.clear();
+  bargeInInFlight = false;
   events?.close();
   events = null;
   const oldMic = micCapture;

@@ -107,7 +107,7 @@ func (r *Recognizer) Transcribe(ctx context.Context, audio []float32, language, 
 		}
 		words = append(words, assembleSegmentWords(segment, start, end, audioSec, tokens)...)
 	}
-	result = interpreter.Recognition{Text: strings.TrimSpace(text.String()), Words: words, Language: language, LatencyMS: float64(time.Since(started).Microseconds()) / 1000, DurationMS: float64(len(audio)) / 16, PromptVersion: "reservation-asr-v2-native", Model: "whisper.cpp-small"}
+	result = interpreter.Recognition{Text: strings.TrimSpace(text.String()), Words: words, Language: language, LatencyMS: float64(time.Since(started).Microseconds()) / 1000, DurationMS: float64(len(audio)) / 16, PromptVersion: "reservation-asr-v3-native", Model: "whisper.cpp-small"}
 	if result.Text == "" {
 		return result, errors.New("인식한 말이 없습니다. 다시 말해 주세요.")
 	}

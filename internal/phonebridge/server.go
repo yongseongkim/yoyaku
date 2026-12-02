@@ -29,7 +29,10 @@ type ServerConfig struct {
 	Transcriber   Transcriber
 	Synthesizer   Synthesizer
 	ShopResponder ShopResponder
-	PhoneOptions  LocalPhoneOptions
+	// Summarizer가 설정되면 확정된 대화에서 유휴 시점에만 사용자 참고용 예약 요약 카드를 비동기로 갱신한다.
+	Summarizer      ReservationSummarizer
+	SummaryDebounce time.Duration
+	PhoneOptions    LocalPhoneOptions
 	// LogDir은 세션별 모듈 통신 파일 로그(JSONL)와 WAV 녹음을 저장할 디렉터리다.
 	// 비어 있고 Root가 있으면 <Root>/.artifacts/phone-sessions 를 사용한다.
 	LogDir string
@@ -61,6 +64,7 @@ type bridgedCall struct {
 	bridge          *Bridge
 	line            *LocalPhone
 	shop            *MockShopPeer
+	summary         *ReservationTracker
 	recorder        *SessionRecorder
 	release         func()
 	subscribers     map[chan interpreter.Event]struct{}
@@ -253,6 +257,7 @@ func (s *Server) snapshot(c *bridgedCall) map[string]any {
 func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		AutoGreeting    *bool  `json:"auto_greeting"`
+		AutoBargeIn     *bool  `json:"auto_barge_in"`
 		MockShopEnabled *bool  `json:"mock_shop_enabled"`
 		ShopScenario    string `json:"shop_scenario"`
 		ShopSituation   string `json:"shop_situation"`
@@ -273,6 +278,10 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	autoGreeting := true
 	if body.AutoGreeting != nil {
 		autoGreeting = *body.AutoGreeting
+	}
+	autoBargeIn := true
+	if body.AutoBargeIn != nil {
+		autoBargeIn = *body.AutoBargeIn
 	}
 	mockShopEnabled := s.cfg.ShopResponder != nil
 	if body.MockShopEnabled != nil {
@@ -363,7 +372,8 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 
 	var shop *MockShopPeer
 	bridgeOpts := BridgeOptions{
-		Recorder: rec,
+		Recorder:    rec,
+		AutoBargeIn: autoBargeIn,
 		OnPhoneDelivered: func(ja string) {
 			if shop != nil {
 				shop.ReceiveCustomerSpeech(ja)
@@ -379,13 +389,23 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		})
 		shop.SetRecorder(rec)
 	}
+	var tracker *ReservationTracker
+	if s.cfg.Summarizer != nil {
+		tracker = NewReservationTracker(callCtx, modelName, s.cfg.Summarizer, s.cfg.SummaryDebounce, rec, func(ev interpreter.Event) {
+			s.broadcast(call, ev)
+		})
+	}
 	call.bridge = bridge
 	call.line = line
 	call.shop = shop
+	call.summary = tracker
 
 	s.mu.Lock()
 	if s.active != nil || s.closed {
 		s.mu.Unlock()
+		if tracker != nil {
+			tracker.Close()
+		}
 		if shop != nil {
 			shop.Close()
 		}
@@ -496,21 +516,32 @@ func (s *Server) handleEndCall(w http.ResponseWriter, _ *http.Request, c *bridge
 func (s *Server) handleStopOutput(w http.ResponseWriter, r *http.Request, c *bridgedCall) {
 	var body struct {
 		CommandID string `json:"command_id"`
+		Reason    string `json:"reason"`
 	}
 	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body)
 	if body.CommandID == "" {
 		body.CommandID = fmt.Sprintf("phone-stop-%d", time.Now().UnixNano())
 	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" {
+		reason = "user_requested"
+	}
+	summary := fmt.Sprintf("사용자 일본어 송출 중단 요청 (command=%s)", body.CommandID)
+	kind := "playback.stop_request"
+	if reason == "barge_in" {
+		summary = fmt.Sprintf("자동 끼어들기(barge-in)로 일본어 송출 중단 요청 (command=%s)", body.CommandID)
+		kind = "playback.barge_in"
+	}
 	c.recorder.Log(CommLogEntry{
-		From: "browser", To: "phone_module", Kind: "playback.stop_request", Track: "user",
-		Summary: fmt.Sprintf("사용자 일본어 송출 중단 요청 (command=%s)", body.CommandID),
-		Payload: map[string]any{"command_id": body.CommandID},
+		From: "browser", To: "phone_module", Kind: kind, Track: "user",
+		Summary: summary,
+		Payload: map[string]any{"command_id": body.CommandID, "reason": reason},
 	})
-	if err := c.bridge.StopOutput(body.CommandID); err != nil {
+	if err := c.bridge.StopOutputWithReason(body.CommandID, reason, reason == "barge_in"); err != nil {
 		writeError(w, 409, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"command_id": body.CommandID, "stats": c.bridge.Stats()})
+	writeJSON(w, 200, map[string]any{"command_id": body.CommandID, "reason": reason, "stats": c.bridge.Stats()})
 }
 
 func (s *Server) handleInjectPhone(w http.ResponseWriter, r *http.Request, c *bridgedCall) {
@@ -732,6 +763,7 @@ func (s *Server) fanoutEvents(c *bridgedCall) {
 			if !ok {
 				return
 			}
+			c.summary.RecordEvent(ev)
 			s.broadcast(c, ev)
 		}
 	}
@@ -749,6 +781,8 @@ func (s *Server) closeCall(c *bridgedCall, status string) {
 	}
 	shop := c.shop
 	c.shop = nil
+	tracker := c.summary
+	c.summary = nil
 	line := c.line
 	c.line = nil
 	rec := c.recorder
@@ -762,6 +796,9 @@ func (s *Server) closeCall(c *bridgedCall, status string) {
 		Payload: map[string]any{"status": status},
 	})
 
+	if tracker != nil {
+		tracker.Close()
+	}
 	if shop != nil {
 		shop.Close()
 	}

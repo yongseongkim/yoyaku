@@ -3,7 +3,7 @@ import { SpeechQueue } from './speech-queue.js';
 
 const $ = id => document.getElementById(id);
 let epoch = 0, socket = null, captures = {}, streams = [], output = null, speech = null;
-let running = false, starting = false, services = {}, stopId = 0, trace = [], rows = new Map();
+let running = false, starting = false, services = {}, stopId = 0, trace = [], rows = new Map(), userTranslating = false;
 const error = text => { $('live-error').textContent = text; $('live-error').hidden = !text; };
 function refresh() {
   const mode = $('live-mode').value, active = running || starting;
@@ -43,15 +43,23 @@ function row(track, id) {
   const key = `${track}:${id}`; if (rows.has(key)) return rows.get(key);
   $('live-conversation').querySelector('.empty')?.remove();
   const article = document.createElement('article'); article.className = `message ${track}`;
-  for (const [name, text] of [['role', track === 'shop' ? 'A · 日本語 → 한국어' : 'B · 한국어 → 日本語'], ['original', ''], ['translated pending', '인식과 번역을 기다리고 있어요…'], ['meta', '잠정 원문']]) {
+  for (const [name, text] of [['role', track === 'shop' ? 'A · 日本語 → 한국어' : 'B · 한국어 → 日本語'], ['original', ''], ['translated pending', '인식과 번역을 기다리고 있어요…'], ['meta', '잠정 원문'], ['warnings', '']]) {
     const p = document.createElement('p'); p.className = name; p.textContent = text;
     if (name === 'original') p.lang = track === 'shop' ? 'ja' : 'ko';
     if (name.startsWith('translated')) p.lang = track === 'shop' ? 'ko' : 'ja';
+    if (name === 'warnings') p.hidden = true;
     article.append(p);
   }
   $('live-conversation').append(article); rows.set(key, article);
   if (rows.size > 80) { const old = rows.keys().next().value; rows.get(old).remove(); rows.delete(old); }
   return article;
+}
+function renderWarnings(item, warnings) {
+  const el = item.querySelector('.warnings');
+  if (!el) return;
+  const msgs = Array.isArray(warnings) ? warnings.map(w => w?.message).filter(Boolean) : [];
+  el.textContent = msgs.map(m => `⚠ ${m}`).join(' / ');
+  el.hidden = msgs.length === 0;
 }
 function send(message) { if (socket?.readyState === 1) socket.send(JSON.stringify(message)); }
 function render(event) {
@@ -59,25 +67,40 @@ function render(event) {
   if (event.type === 'audio.processed') return captures[event.track]?.buffer.ack(event.window_id, event.sequence, event.reason);
   if (event.type === 'audio.consume') return captures[event.track]?.buffer.consume(event.window_id, event.through_samples);
   if (event.type === 'audio.discard') return captures[event.track]?.buffer.discard(event.window_id);
-  if (event.type === 'playback.clear') { speech?.clear(event.next_generation); send({ type: 'playback.cleared', command_id: event.command_id }); return; }
-  if (event.type === 'recovery') { error(event.message ?? '의미를 더 확인하고 있어요. 이어서 말하거나 통역을 다시 시작해 주세요.'); return; }
+  if (event.type === 'playback.clear') {
+    userTranslating = false;
+    speech?.clear(event.next_generation);
+    send({ type: 'playback.cleared', command_id: event.command_id });
+    captures.user?.buffer.resumeSending();
+    if (event.reason === 'barge_in') $('live-status').textContent = '자동 끼어들기 · 새 발화 듣는 중';
+    return;
+  }
+  if (event.type === 'recovery') { if (event.track === 'user') userTranslating = false; error(event.message ?? '의미를 더 확인하고 있어요. 이어서 말하거나 통역을 다시 시작해 주세요.'); return; }
   if (event.type === 'error') return end(event.message);
   if (event.type === 'chunk.wait') { $('live-status').textContent = event.reason === 'meaning_incomplete' ? '이어지는 말을 기다려요' : '원문 안정화 확인 중'; return; }
-  if (event.type === 'chunk.decision') { $('live-status').textContent = `${event.track === 'shop' ? '일본어' : '한국어'} 구간 ${event.label === 'R' ? '의미 완결' : '이어서 듣기'}`; return; }
+  if (event.type === 'chunk.decision') { $('live-status').textContent = `${event.track === 'shop' ? '일본어' : '한국어'} 구간 ${event.label === 'R' ? '의미 완결' : '이어서 듣기'}${event.fast_path ? ' · 규칙 즉시' : ''}`; return; }
   if (event.type === 'transcript' || event.type === 'source.commit') {
     const item = row(event.track, event.window_id); item.querySelector('.original').textContent = event.text;
     item.querySelector('.meta').textContent = event.type === 'source.commit' ? '안정된 의미 구간 확정' : `인식 ${event.latency_ms ?? '—'}ms · 잠정 원문`;
+    if (event.type === 'source.commit' && event.track === 'user') userTranslating = true;
+    renderWarnings(item, event.warnings);
   } else if (event.type === 'caption.update') {
     const item = row('shop', event.segment_id); item.querySelector('.translated').textContent = event.text;
     item.querySelector('.translated').classList.toggle('pending', event.provisional);
     item.querySelector('.meta').textContent = `${event.provisional ? '잠정 자막 · 이후 수정될 수 있어요' : '확정 자막'} · ${event.model ?? ''}`;
+    renderWarnings(item, event.warnings);
   } else if (event.type === 'caption.invalidate') {
     const item = row('shop', event.segment_id); item.querySelector('.translated').textContent = '원문 변경 · 자막 수정 중…';
     item.querySelector('.translated').classList.add('pending');
+    renderWarnings(item, []);
   } else if (event.type === 'tts.request') {
     const item = row('user', event.segment_id); item.querySelector('.original').textContent = event.source_text;
-    item.querySelector('.translated').textContent = event.text; item.querySelector('.translated').classList.remove('pending');
-    item.querySelector('.meta').textContent = `확정 번역 · ${event.model ?? ''}`;
+    const isFinal = event.final_chunk !== false;
+    if (isFinal) userTranslating = false;
+    item.querySelector('.translated').textContent = event.full_text || event.text;
+    item.querySelector('.translated').classList.toggle('pending', !isFinal);
+    item.querySelector('.meta').textContent = `${isFinal ? '확정 번역' : '절 단위 조기 송출 중'} · ${event.model ?? ''}`;
+    if (Array.isArray(event.warnings) || isFinal) renderWarnings(item, event.warnings);
     if ($('live-speak').checked) speech.enqueue(event);
   }
   $('live-conversation').scrollTop = $('live-conversation').scrollHeight;
@@ -102,13 +125,22 @@ async function play(wav, signal, effect) {
     catch (error) { signal.removeEventListener('abort', stop); source.disconnect(); reject(error); }
   });
 }
+function triggerLiveBargeIn() {
+  if (!running) return;
+  userTranslating = false;
+  speech?.clear();
+  captures.user?.buffer.pauseSending();
+  send({ type: 'user.stop_output', command_id: `barge-${++stopId}`, reason: 'barge_in' });
+  setTimeout(() => captures.user?.buffer.resumeSending(), 400);
+}
 function stopOutput() {
   if (!running) return;
+  userTranslating = false;
   speech.clear(); captures.user?.buffer.discard();
-  send({ type: 'user.stop_output', command_id: `stop-${++stopId}` });
+  send({ type: 'user.stop_output', command_id: `stop-${++stopId}`, reason: 'user_requested' });
 }
 async function end(message = '') {
-  const token = ++epoch; running = starting = false;
+  const token = ++epoch; running = starting = false; userTranslating = false;
   const previous = captures; captures = {};
   speech?.close(); speech = null;
   socket?.close(); socket = null;
@@ -169,11 +201,19 @@ async function start() {
     } });
     rows.clear(); trace = []; $('live-conversation').replaceChildren(); $('live-trace').textContent = '';
     for (const [track, stream] of Object.entries(inputs)) {
-      const capture = await captureContinuous({ stream, track, onError: message => { if (token === epoch) end(message); }, onLevel: level => { if (token === epoch) $(`${track}-level`).style.width = `${Math.round(level * 100)}%`; }, onWindow: (meta, wav) => {
-        if (token !== epoch || ws.readyState !== 1) return;
-        if (ws.bufferedAmount > 1000000) return end('오디오 전송이 밀리고 있습니다. 통역을 다시 시작해 주세요.');
-        ws.send(JSON.stringify({ ...meta, wav: audioBase64(wav) }));
-      } });
+      const capture = await captureContinuous({
+        stream,
+        track,
+        onError: message => { if (token === epoch) end(message); },
+        onLevel: level => { if (token === epoch) $(`${track}-level`).style.width = `${Math.round(level * 100)}%`; },
+        shouldBargeIn: track === 'user' ? () => token === epoch && running && $('live-barge-in').checked && (userTranslating || Boolean(speech?.isActive())) : null,
+        onBargeIn: track === 'user' ? triggerLiveBargeIn : null,
+        onWindow: (meta, wav) => {
+          if (token !== epoch || ws.readyState !== 1) return;
+          if (ws.bufferedAmount > 1000000) return end('오디오 전송이 밀리고 있습니다. 통역을 다시 시작해 주세요.');
+          ws.send(JSON.stringify({ ...meta, wav: audioBase64(wav) }));
+        },
+      });
       if (token !== epoch) { await capture.cancel(); return; }
       captures[track] = capture;
     }

@@ -103,7 +103,7 @@ func (s *Session) eligible(w *window) []candidate {
 	result := []candidate{}
 	for _, c := range w.candidates {
 		if c.end <= w.agreed && s.opts.Now().Sub(w.first[c.text]) >= s.opts.StableFor &&
-			(w.quiet >= 700 || time.Duration(w.samples-c.through)*time.Second/16000 >= s.opts.Lookahead) && !w.denied[c.text] {
+			(w.quiet >= s.opts.QuietFor || time.Duration(w.samples-c.through)*time.Second/16000 >= s.opts.Lookahead) && !w.denied[c.text] {
 			result = append(result, c)
 		}
 	}

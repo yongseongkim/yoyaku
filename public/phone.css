@@ -73,6 +73,27 @@
 .mini-audio-chip{display:inline-flex;align-items:center;gap:8px;padding:5px 10px;border-radius:10px;background:#fff;border:1px solid #d5e0d3;font-size:11px;color:#35533f}
 .mini-audio-chip audio{height:26px;max-width:195px}
 
+/* 숫자 불일치·ASR 오인식 의심 경고 배너 */
+.turn-warnings{display:flex;flex-direction:column;gap:5px;margin-top:9px}
+.turn-warning-item{display:flex;align-items:flex-start;gap:6px;padding:7px 10px;border-radius:9px;background:#fdf3df;border:1px solid #ecc98c;color:#7a4b0d;font-size:12px;line-height:1.45;font-weight:550}
+
+/* 실시간 예약 정보 메모 카드 (유휴 시점 비동기 요약 · 자동 확정 안 함) */
+.reservation-summary-card{border:1px solid #cfe0d4;border-radius:14px;background:#f7fbf8;padding:13px 16px;margin-bottom:14px}
+.summary-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin-bottom:10px}
+.summary-head h2{margin:0;font-size:13.5px;color:#223b30}
+.summary-badge{font-size:11px;font-weight:750;padding:3px 9px;border-radius:999px;background:#e4ece0;color:#48634a}
+.summary-badge.status-unconfirmed{background:#eef1ec;color:#556657}
+.summary-badge.status-requested{background:#fcf0d9;color:#8a5612}
+.summary-badge.status-waitlist{background:#efe9fa;color:#58358a}
+.summary-badge.status-confirmed_by_shop{background:#dcf2e5;color:#1b6241}
+.summary-badge.status-cancelled{background:#fbede8;color:#923e2b}
+.summary-disclaimer{margin-left:auto;font-size:11px;color:#627564}
+.summary-grid{margin:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px 10px}
+.summary-field{background:#fff;border:1px solid #e1e9df;border-radius:9px;padding:7px 10px}
+.summary-field dt{font-size:10.5px;font-weight:700;color:#607462;margin-bottom:2px}
+.summary-field dd{margin:0;font-size:12.5px;font-weight:600;color:#223b30;overflow-wrap:anywhere;line-height:1.4}
+.summary-field dd.empty-val{color:#9aa798;font-weight:400}
+
 /* 실시간 디버깅 패널 (디버깅 ON 시 메인 우측에 표시) */
 .pipeline-board{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:12px}
 .module-node{border:1px solid #dce3d8;border-radius:11px;background:#fff;padding:8px 11px;transition:border-color .2s,box-shadow .2s,background .2s}
