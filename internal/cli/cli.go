@@ -69,6 +69,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
   check-audio WAV ko|ja          WAV 파일을 한국어 또는 일본어로 인식한 결과를 봅니다.
   check-live                     합성 음성으로 양방향 통역 연결을 점검합니다.
   replay-audio [옵션] WAV ko|ja  WAV를 연속 통역처럼 누적 전송하며 전화 음질 열화(--phone)와 스트리밍 지표를 기록합니다.
+  measure-latency [--trials 5]   실행 중인 로컬 모델로 저지연·스트리밍 TTS·예약 요약 지표를 반복 실측합니다.
   benchmark [disfluency]         기본 문구로 모델을 평가합니다. disfluency는 머뭇거림과 예약 의도를 시험합니다.`)
 		return nil
 	case "setup":
@@ -163,6 +164,8 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return checkLive(ctx, *root, *addr, out)
 	case "replay-audio":
 		return replayAudioCommand(ctx, *root, *addr, args[1:], out)
+	case "measure-latency":
+		return measureLatencyCommand(ctx, *root, args[1:], out)
 	case "benchmark":
 		return benchmark(ctx, *root, args[1:], out)
 	case "scenarios":
