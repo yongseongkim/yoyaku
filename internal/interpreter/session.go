@@ -420,12 +420,8 @@ func (s *Session) commit(track string, w *window, c candidate) {
 	s.windows[track] = nil
 	s.emit(Event{"type": "audio.consume", "track": track, "window_id": w.id, "through_samples": through})
 }
-func (s *Session) StopOutput(id string) error {
-	return s.StopOutputWithReason(id, "user_requested")
-}
-
-// StopOutputWithReason은 지정한 사유(user_requested | barge_in 등)로 진행 중인 사용자 출력 세대를 무효화하고 playback.clear를 보낸다.
-func (s *Session) StopOutputWithReason(id, reason string) error {
+// StopOutput은 지정한 사유(user_requested | barge_in 등)로 진행 중인 사용자 출력 세대를 무효화하고 playback.clear를 보낸다.
+func (s *Session) StopOutput(id, reason string) error {
 	if reason == "" {
 		reason = "user_requested"
 	}

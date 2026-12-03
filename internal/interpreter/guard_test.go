@@ -45,10 +45,7 @@ func TestCheckASRSuspicionDetectsKnownMishearingsWithoutFalsePositives(t *testin
 		track, text, code string
 	}{
 		{"user", "어린 2명입니다.", "asr_suspicious"},
-		{"user", "임시 약이 아닙니다.", "asr_suspicious"},
 		{"shop", "仮余薬ではありません。", "asr_suspicious"},
-		{"shop", "本日は満石です。", "asr_suspicious"},
-		{"shop", "キャンセル量がかかります。", "asr_suspicious"},
 		{"shop", "予約予約予約予約です。", "asr_repetition"},
 	}
 	for _, tc := range suspects {

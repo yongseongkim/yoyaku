@@ -50,23 +50,6 @@ type ShopTurn struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
-
-// ReservationSummary는 확정된 대화에서 유휴 시점에만 추출하는 사용자 참고용 예약 정보 요약이다.
-// 통역기 바깥에서 동작하며 예약을 대신 확정하지 않는다.
-type ReservationSummary struct {
-	Status             string  `json:"status"`
-	Date               string  `json:"date"`
-	Time               string  `json:"time"`
-	PartySize          string  `json:"party_size"`
-	Seating            string  `json:"seating"`
-	Name               string  `json:"name"`
-	Phone              string  `json:"phone"`
-	Allergies          string  `json:"allergies"`
-	CancellationPolicy string  `json:"cancellation_policy"`
-	Notes              string  `json:"notes"`
-	PromptVersion      string  `json:"prompt_version,omitempty"`
-	LatencyMS          float64 `json:"latency_ms,omitempty"`
-}
 type Client struct {
 	HTTP                          *http.Client
 	LLMURL, SpeechURL, ControlURL string
@@ -416,29 +399,14 @@ func (c *Client) TranslateStream(ctx context.Context, input interpreter.Translat
 	return value.(interpreter.Result), nil
 }
 
-// ExtractReservationSummary는 확정된 대화 이력에서 날짜·시각·인원·좌석·성함·취소 규정·확정 언급 여부를
-// 사용자 참고용 JSON으로 추출한다. 실시간 통역을 방해하지 않도록 추론 큐가 완전히 유휴일 때만 실행한다.
-func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpreter.Turn, expected string) (ReservationSummary, error) {
-	if len(turns) == 0 {
-		return ReservationSummary{}, errors.New("Empty dialogue turns")
+// CompleteIdle은 실시간 통역 큐가 완전히 유휴일 때만 범용 로컬 LLM에 시스템·사용자 프롬프트 완료를 요청한다.
+// 통역 외 부가 기능(예: 사용자 참고용 예약 정보 메모 추출)에서 호출하며, 큐가 바쁘면 interpreter.ErrDeferred를 반환한다.
+func (c *Client) CompleteIdle(ctx context.Context, systemPrompt, userContent, expected string, maxTokens int) (interpreter.Result, error) {
+	if strings.TrimSpace(systemPrompt) == "" || strings.TrimSpace(userContent) == "" {
+		return interpreter.Result{}, errors.New("Empty idle completion input")
 	}
-	if len(turns) > 20 {
-		turns = turns[len(turns)-20:]
-	}
-	clean := make([]interpreter.Turn, 0, len(turns))
-	for _, t := range turns {
-		text := strings.TrimSpace(t.Text)
-		if text == "" || (t.Speaker != "shop" && t.Speaker != "user") {
-			continue
-		}
-		r := []rune(text)
-		if len(r) > 400 {
-			text = string(r[:400])
-		}
-		clean = append(clean, interpreter.Turn{Speaker: t.Speaker, Text: text})
-	}
-	if len(clean) == 0 {
-		return ReservationSummary{}, errors.New("Empty dialogue turns")
+	if maxTokens <= 0 {
+		maxTokens = 256
 	}
 	value, err := c.llm.doWith(ctx, enqueueOptions{priority: prioritySummary, onlyWhenIdle: true}, func(ctx context.Context) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -449,25 +417,21 @@ func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpre
 			return nil, err
 		}
 		if expected != "" && model.Profile != expected {
-			return nil, errors.New("Model changed during reservation summary")
+			return nil, errors.New("Model changed during idle completion")
 		}
 		if model.TranslationOnly {
 			return nil, errors.New("Selected model supports translation only")
-		}
-		payload, err := marshal(map[string]any{"turns": clean})
-		if err != nil {
-			return nil, err
 		}
 		body := map[string]any{
 			"model":                "default_model",
 			"stream":               false,
 			"temperature":          0,
 			"seed":                 0,
-			"max_tokens":           256,
+			"max_tokens":           maxTokens,
 			"chat_template_kwargs": map[string]bool{"enable_thinking": false},
 			"messages": []map[string]string{
-				{"role": "system", "content": Prompts.Summary},
-				{"role": "user", "content": string(payload)},
+				{"role": "system", "content": systemPrompt},
+				{"role": "user", "content": userContent},
 			},
 		}
 		data, err := marshal(body)
@@ -485,67 +449,21 @@ func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpre
 			return nil, err
 		}
 		if len(response.Choices) != 1 {
-			return nil, errors.New("Missing reservation summary response")
-		}
-		summary, err := parseReservationSummary(response.Choices[0].Message.Content)
-		if err != nil {
-			return nil, err
+			return nil, errors.New("Missing idle completion response")
 		}
 		after, err := c.Model(ctx)
 		if err != nil || after.Profile != model.Profile {
-			return nil, errors.New("Model changed during reservation summary")
+			return nil, errors.New("Model changed during idle completion")
 		}
-		summary.PromptVersion = Prompts.SummaryVersion
-		summary.LatencyMS = float64(time.Since(started).Microseconds()) / 1000
-		return summary, nil
+		return interpreter.Result{
+			Text:      strings.TrimSpace(response.Choices[0].Message.Content),
+			LatencyMS: float64(time.Since(started).Microseconds()) / 1000,
+		}, nil
 	})
 	if err != nil {
-		return ReservationSummary{}, err
+		return interpreter.Result{}, err
 	}
-	return value.(ReservationSummary), nil
-}
-
-func parseReservationSummary(raw string) (ReservationSummary, error) {
-	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "```") {
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = s[nl+1:]
-		}
-		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
-	}
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start < 0 || end <= start {
-		return ReservationSummary{}, errors.New("Invalid reservation summary JSON")
-	}
-	var out ReservationSummary
-	if err := json.Unmarshal([]byte(s[start:end+1]), &out); err != nil {
-		return ReservationSummary{}, err
-	}
-	switch strings.TrimSpace(out.Status) {
-	case "unconfirmed", "requested", "waitlist", "confirmed_by_shop", "cancelled":
-		out.Status = strings.TrimSpace(out.Status)
-	default:
-		out.Status = "unconfirmed"
-	}
-	trimField := func(v string) string {
-		v = strings.TrimSpace(v)
-		r := []rune(v)
-		if len(r) > 120 {
-			return string(r[:120])
-		}
-		return v
-	}
-	out.Date = trimField(out.Date)
-	out.Time = trimField(out.Time)
-	out.PartySize = trimField(out.PartySize)
-	out.Seating = trimField(out.Seating)
-	out.Name = trimField(out.Name)
-	out.Phone = trimField(out.Phone)
-	out.Allergies = trimField(out.Allergies)
-	out.CancellationPolicy = trimField(out.CancellationPolicy)
-	out.Notes = trimField(out.Notes)
-	return out, nil
+	return value.(interpreter.Result), nil
 }
 
 // ShopReply는 통역기 바깥의 모의 매장 직원 테스트에서만 호출한다.

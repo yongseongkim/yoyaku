@@ -182,7 +182,7 @@ func TestBridgeRunsSTTInPhoneModuleAndHandlesStopClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstMark := <-phoneSink.markCh
-	if err := bridge.StopOutput("stop-1"); err != nil {
+	if err := bridge.StopOutput("stop-1", ""); err != nil {
 		t.Fatal(err)
 	}
 	waitEvent(t, bridge.Events(), "playback.cancelled", nil)
@@ -277,13 +277,13 @@ func TestIncrementalStreamSpeaksOnceToPhoneAndMockShopReplies(t *testing.T) {
 	bridge.AttachPhone(line)
 
 	shopSpoke := make(chan string, 4)
-	shop = NewMockShopPeer(ctx, "available", "", ShopResponderFunc(func(_ context.Context, sysPrompt string, history []ShopTurn) (string, error) {
+	shop = NewMockShopPeer(ctx, "available", "", func(_ context.Context, sysPrompt string, history []ShopTurn) (string, error) {
 		shopCalls.Add(1)
 		if !strings.Contains(sysPrompt, "居酒屋") || len(history) == 0 || history[len(history)-1].Content != "2名で予約したいのですが。" {
 			t.Errorf("unexpected mock shop input: prompt=%q history=%+v", sysPrompt, history)
 		}
 		return "かしこまりました。何時をご希望でしょうか。", nil
-	}), synth, line, func(ev interpreter.Event) {
+	}, synth, line, func(ev interpreter.Event) {
 		if ev["type"] == "mock_shop.spoke" {
 			shopSpoke <- asString(ev["text"])
 		}
@@ -374,11 +374,11 @@ func TestServerSingleNodeHTTPAndSSEWithMockShopEndToEnd(t *testing.T) {
 		Synthesizer: SynthesizerFunc(func(context.Context, string) ([]byte, error) {
 			return toneWAV(1.0), nil
 		}),
-		ShopResponder: ShopResponderFunc(func(_ context.Context, sysPrompt string, history []ShopTurn) (string, error) {
+		ShopReply: func(_ context.Context, sysPrompt string, history []ShopTurn) (string, error) {
 			shopPromptSeen.Store(sysPrompt)
 			shopTurn.Add(1)
 			return "19時は満席ですが、20時でしたらご用意できます。", nil
-		}),
+		},
 		PhoneOptions: LocalPhoneOptions{FramePace: 2 * time.Millisecond},
 	})
 	defer srv.Close()
@@ -653,7 +653,7 @@ func TestReservationTrackerDefersWhenBusyAndPersistsSummaryAndWarnings(t *testin
 
 	var calls atomic.Int64
 	gotEv := make(chan interpreter.Event, 4)
-	tracker := NewReservationTracker(ctx, "gemma26b", ReservationSummarizerFunc(func(_ context.Context, turns []interpreter.Turn, _ string) (ReservationSummary, error) {
+	tracker := NewReservationTracker(ctx, "gemma26b", func(_ context.Context, turns []interpreter.Turn, _ string) (ReservationSummary, error) {
 		if calls.Add(1) == 1 {
 			return ReservationSummary{}, interpreter.ErrDeferred
 		}
@@ -663,7 +663,7 @@ func TestReservationTrackerDefersWhenBusyAndPersistsSummaryAndWarnings(t *testin
 			PartySize: "4명",
 			Name:      "강유리",
 		}, nil
-	}), 10*time.Millisecond, rec, func(ev interpreter.Event) {
+	}, 10*time.Millisecond, rec, func(ev interpreter.Event) {
 		gotEv <- ev
 	})
 	tracker.retryDelay = 15 * time.Millisecond
@@ -824,5 +824,98 @@ func TestMultiChunkStreamingTTSCallsOnPhoneDeliveredOnceAndAutoBargeInPreservesA
 	bridge.mu.Unlock()
 	if !hasAudio {
 		t.Fatal("auto barge-in discarded new user speech frames")
+	}
+}
+
+func TestNewServerRecoversStaleInProgressSessionsOnStartup(t *testing.T) {
+	logDir := t.TempDir()
+	rec, err := NewSessionRecorder(logDir, "", SessionMeta{
+		ID:     "call-20261203-stale001",
+		Status: "in-progress",
+		Model:  "gemma26b",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Finalize 없이 프로세스가 비정상 종료된 잔여 세션을 재현한다.
+	_ = rec.logFile.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(ctx, ServerConfig{LogDir: logDir})
+	defer srv.Close()
+
+	sessions, err := ListSessionHistory(logDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].Status != "interrupted" || sessions[0].EndedAt == "" {
+		t.Fatalf("expected stale in-progress session to be marked interrupted on startup, got %+v", sessions)
+	}
+	// 서버를 다시 띄워도 이미 interrupted인 세션이 그대로 수렴해야 한다(멱등성).
+	srv2 := NewServer(ctx, ServerConfig{LogDir: logDir})
+	defer srv2.Close()
+	sessions2, err := ListSessionHistory(logDir)
+	if err != nil || len(sessions2) != 1 || sessions2[0].Status != "interrupted" {
+		t.Fatalf("stale recovery is not idempotent: %+v err=%v", sessions2, err)
+	}
+}
+
+func TestStreamBufferAccumulatesAndConsumesPrefix(t *testing.T) {
+	b := NewStreamBuffer("shop", BufferOptions{IntervalMS: 900, MinAudioMS: 900, QuietConfirmMS: 900})
+	voiceFrame := make([]float32, 1600)
+	for i := range voiceFrame {
+		voiceFrame[i] = float32(math.Sin(2*math.Pi*600*float64(i)/16000)) * 0.25
+	}
+	silentFrame := make([]float32, 1600)
+	var first *AudioWindow
+	for i := 0; i < 12; i++ {
+		w, err := b.Add(voiceFrame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w != nil && first == nil {
+			first = w
+		}
+	}
+	if first == nil || first.Meta.WindowID != "shop-1" || first.Meta.Sequence != 1 || first.Meta.Samples < 14400 {
+		t.Fatalf("unexpected first window: %#v", first)
+	}
+	// 앞부분 8,000샘플만 덜어내면 다음 윈도우 ID(shop-2)로 넘어가고 뒷부분 오디오를 남겨야 한다.
+	b.Ack(first.Meta.WindowID, first.Meta.Sequence, "processed")
+	next := b.Consume("shop-1", 8000)
+	if b.WindowID() != "shop-2" || !b.HasAudio() {
+		t.Fatalf("tail audio lost after prefix consume: id=%s hasAudio=%v", b.WindowID(), b.HasAudio())
+	}
+	if next != nil && next.Meta.WindowID != "shop-2" {
+		t.Fatalf("unexpected window after consume: %#v", next)
+	}
+	// 남은 오디오를 모두 덜어내면 버퍼가 비고 이후 무음은 프리버퍼로만 쌓인다.
+	b.Discard("")
+	if b.HasAudio() {
+		t.Fatal("expected empty buffer after discard")
+	}
+	if w, err := b.Add(silentFrame); err != nil || w != nil {
+		t.Fatalf("silence triggered send: %#v %v", w, err)
+	}
+}
+
+func TestBuildAndParseReservationSummary(t *testing.T) {
+	payload, err := BuildSummaryPayload([]interpreter.Turn{
+		{Speaker: "shop", Text: "何名様でしょうか。"},
+		{Speaker: "user", Text: "4명이고 강유리입니다."},
+		{Speaker: "invalid", Text: "ignored"},
+	})
+	if err != nil || !strings.Contains(payload, "何名様でしょうか。") || strings.Contains(payload, "ignored") {
+		t.Fatalf("unexpected summary payload: %q err=%v", payload, err)
+	}
+	raw := "```json\n{\"status\":\"requested\",\"date\":\"12월 5일\",\"time\":\"19:30\",\"party_size\":\"4명\",\"seating\":\"카운터\",\"name\":\"강유리\",\"allergies\":\"메밀\"}\n```"
+	sum, err := ParseReservationSummary(raw)
+	if err != nil || sum.Status != "requested" || sum.PartySize != "4명" || sum.Name != "강유리" || sum.Allergies != "메밀" {
+		t.Fatalf("unexpected parsed summary: %+v err=%v", sum, err)
+	}
+	fallback, err := ParseReservationSummary(`{"status":"unknown_status","party_size":"2명"}`)
+	if err != nil || fallback.Status != "unconfirmed" {
+		t.Fatalf("unexpected status fallback: %+v err=%v", fallback, err)
 	}
 }

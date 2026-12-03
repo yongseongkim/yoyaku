@@ -153,7 +153,7 @@ func TestBargeInCancelsMidStreamAndTagsPlaybackClearReason(t *testing.T) {
 	<-streamEntered
 	h.next("tts.request", nil) // 첫 절 도착
 
-	if err := h.s.StopOutputWithReason("barge-1", "barge_in"); err != nil {
+	if err := h.s.StopOutput("barge-1", "barge_in"); err != nil {
 		t.Fatal(err)
 	}
 	clr := h.next("playback.clear", nil)

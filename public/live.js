@@ -131,7 +131,6 @@ function triggerLiveBargeIn() {
   speech?.clear();
   captures.user?.buffer.pauseSending();
   send({ type: 'user.stop_output', command_id: `barge-${++stopId}`, reason: 'barge_in' });
-  setTimeout(() => captures.user?.buffer.resumeSending(), 400);
 }
 function stopOutput() {
   if (!running) return;

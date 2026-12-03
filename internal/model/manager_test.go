@@ -184,3 +184,23 @@ func TestPinnedCatalog(t *testing.T) {
 		t.Fatal("Unsafe archive path accepted")
 	}
 }
+
+func TestLocalKeyRecoversFromEmptyOrCorruptFileAndIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	keyPath := filepath.Join(root, ".local-native", "worker.key")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 키 생성 직후 크래시로 0바이트 파일만 남은 잔여 상태를 재현한다.
+	if err := os.WriteFile(keyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := LocalKey(root)
+	if err != nil || len(first) != 64 {
+		t.Fatalf("LocalKey failed to recover from 0-byte key file: key=%q err=%v", first, err)
+	}
+	second, err := LocalKey(root)
+	if err != nil || second != first {
+		t.Fatalf("LocalKey is not idempotent: first=%q second=%q err=%v", first, second, err)
+	}
+}

@@ -28,9 +28,9 @@ type ServerConfig struct {
 	NewTranslator func(ctx context.Context, model string) (Translator, error)
 	Transcriber   Transcriber
 	Synthesizer   Synthesizer
-	ShopResponder ShopResponder
-	// Summarizer가 설정되면 확정된 대화에서 유휴 시점에만 사용자 참고용 예약 요약 카드를 비동기로 갱신한다.
-	Summarizer      ReservationSummarizer
+	ShopReply     ShopReplyFunc
+	// Summarize가 설정되면 확정된 대화에서 유휴 시점에만 사용자 참고용 예약 요약 카드를 비동기로 갱신한다.
+	Summarize       SummarizeFunc
 	SummaryDebounce time.Duration
 	PhoneOptions    LocalPhoneOptions
 	// LogDir은 세션별 모듈 통신 파일 로그(JSONL)와 WAV 녹음을 저장할 디렉터리다.
@@ -91,6 +91,9 @@ func NewServer(parent context.Context, cfg ServerConfig) *Server {
 	if logDir == "" && cfg.Root != "" {
 		logDir = filepath.Join(cfg.Root, ".artifacts", "phone-sessions")
 	}
+	if logDir != "" {
+		_ = RecoverStaleSessions(logDir)
+	}
 	return &Server{
 		ctx:    ctx,
 		cancel: cancel,
@@ -148,7 +151,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{
 				"mode":             "single-node-bridge",
 				"real_phone_ready": false,
-				"mock_shop_ready":  s.cfg.ShopResponder != nil,
+				"mock_shop_ready":  s.cfg.ShopReply != nil,
 				"shop_scenarios":   ShopScenarios,
 				"shop_samples":     quickShopSamples,
 				"audio_encoding":   "audio/x-mulaw",
@@ -283,9 +286,9 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	if body.AutoBargeIn != nil {
 		autoBargeIn = *body.AutoBargeIn
 	}
-	mockShopEnabled := s.cfg.ShopResponder != nil
+	mockShopEnabled := s.cfg.ShopReply != nil
 	if body.MockShopEnabled != nil {
-		mockShopEnabled = *body.MockShopEnabled && s.cfg.ShopResponder != nil
+		mockShopEnabled = *body.MockShopEnabled && s.cfg.ShopReply != nil
 	}
 	preset := findShopScenario(body.ShopScenario)
 	situation := strings.TrimSpace(body.ShopSituation)
@@ -384,14 +387,14 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	line := NewLocalPhone(callCtx, bridge.ReceivePhonePCMU, bridge.HandlePhoneMark, s.cfg.PhoneOptions)
 	bridge.AttachPhone(line)
 	if mockShopEnabled {
-		shop = NewMockShopPeer(callCtx, preset.ID, situation, s.cfg.ShopResponder, s.cfg.Synthesizer, line, func(ev interpreter.Event) {
+		shop = NewMockShopPeer(callCtx, preset.ID, situation, s.cfg.ShopReply, s.cfg.Synthesizer, line, func(ev interpreter.Event) {
 			s.broadcast(call, ev)
 		})
 		shop.SetRecorder(rec)
 	}
 	var tracker *ReservationTracker
-	if s.cfg.Summarizer != nil {
-		tracker = NewReservationTracker(callCtx, modelName, s.cfg.Summarizer, s.cfg.SummaryDebounce, rec, func(ev interpreter.Event) {
+	if s.cfg.Summarize != nil {
+		tracker = NewReservationTracker(callCtx, modelName, s.cfg.Summarize, s.cfg.SummaryDebounce, rec, func(ev interpreter.Event) {
 			s.broadcast(call, ev)
 		})
 	}
@@ -537,7 +540,7 @@ func (s *Server) handleStopOutput(w http.ResponseWriter, r *http.Request, c *bri
 		Summary: summary,
 		Payload: map[string]any{"command_id": body.CommandID, "reason": reason},
 	})
-	if err := c.bridge.StopOutputWithReason(body.CommandID, reason, reason == "barge_in"); err != nil {
+	if err := c.bridge.StopOutput(body.CommandID, reason); err != nil {
 		writeError(w, 409, err.Error())
 		return
 	}

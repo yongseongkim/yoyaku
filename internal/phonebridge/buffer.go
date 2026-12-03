@@ -47,7 +47,7 @@ func (o BufferOptions) defaults() BufferOptions {
 }
 
 // StreamBuffer는 16 kHz float32 오디오 프레임을 누적해 브라우저 continuous-audio.js와 같은 규칙으로
-// 0.9~20초 WAV 윈도우를 만들고, audio.consume을 받으면 확정된 앞부분만 덜어낸다.
+// WAV 윈도우(기본 0.45~20초)를 만들고, audio.consume을 받으면 확정된 앞부분만 덜어낸다.
 type StreamBuffer struct {
 	track         string
 	opts          BufferOptions

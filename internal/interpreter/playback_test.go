@@ -46,7 +46,7 @@ func TestStopCancelsLateUserDecisionButKeepsCaptions(t *testing.T) {
 	h.at.Add(700)
 	h.audio("user", "네 명입니다.", 2, 1)
 	<-entered
-	if err := h.s.StopOutput("stop-1"); err != nil {
+	if err := h.s.StopOutput("stop-1", ""); err != nil {
 		t.Fatal(err)
 	}
 	h.next("playback.clear", nil)
@@ -76,7 +76,7 @@ func TestTranslationFailureBlocksUntilExplicitStopAndMatchingAck(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatal("failed sentence skipped")
 	}
-	_ = h.s.StopOutput("clear-1")
+	_ = h.s.StopOutput("clear-1", "")
 	h.next("playback.clear", nil)
 	h.commit("user", "새 문장입니다.", 3)
 	<-finished
@@ -106,7 +106,7 @@ func TestTranslationFailureBlocksUntilExplicitStopAndMatchingAck(t *testing.T) {
 	if e["generation"] != 1 || e["source_text"] != "새 문장입니다." {
 		t.Fatal(e)
 	}
-	if err := h.s.StopOutput("clear-1"); err != nil {
+	if err := h.s.StopOutput("clear-1", ""); err != nil {
 		t.Fatal(err)
 	}
 	h.s.mu.Lock()

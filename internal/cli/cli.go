@@ -274,33 +274,30 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 			},
 			Transcriber: client,
 			Synthesizer: phonebridge.SynthesizerFunc(app.SynthesizeWAV),
-			ShopResponder: phonebridge.ShopResponderFunc(func(rctx context.Context, sysPrompt string, history []phonebridge.ShopTurn) (string, error) {
+			ShopReply: func(rctx context.Context, sysPrompt string, history []phonebridge.ShopTurn) (string, error) {
 				turns := make([]worker.ShopTurn, 0, len(history))
 				for _, t := range history {
 					turns = append(turns, worker.ShopTurn{Role: t.Role, Content: t.Content})
 				}
 				return client.ShopReply(rctx, sysPrompt, turns)
-			}),
-			Summarizer: phonebridge.ReservationSummarizerFunc(func(rctx context.Context, turns []interpreter.Turn, modelName string) (phonebridge.ReservationSummary, error) {
-				res, err := client.ExtractReservationSummary(rctx, turns, modelName)
+			},
+			Summarize: func(rctx context.Context, turns []interpreter.Turn, modelName string) (phonebridge.ReservationSummary, error) {
+				payload, err := phonebridge.BuildSummaryPayload(turns)
 				if err != nil {
 					return phonebridge.ReservationSummary{}, err
 				}
-				return phonebridge.ReservationSummary{
-					Status:             res.Status,
-					Date:               res.Date,
-					Time:               res.Time,
-					PartySize:          res.PartySize,
-					Seating:            res.Seating,
-					Name:               res.Name,
-					Phone:              res.Phone,
-					Allergies:          res.Allergies,
-					CancellationPolicy: res.CancellationPolicy,
-					Notes:              res.Notes,
-					PromptVersion:      res.PromptVersion,
-					LatencyMS:          res.LatencyMS,
-				}, nil
-			}),
+				res, err := client.CompleteIdle(rctx, worker.Prompts.Summary, payload, modelName, 256)
+				if err != nil {
+					return phonebridge.ReservationSummary{}, err
+				}
+				summary, err := phonebridge.ParseReservationSummary(res.Text)
+				if err != nil {
+					return phonebridge.ReservationSummary{}, err
+				}
+				summary.PromptVersion = worker.Prompts.SummaryVersion
+				summary.LatencyMS = res.LatencyMS
+				return summary, nil
+			},
 		})
 		defer bridge.Close()
 		handler.MountPhone(bridge)

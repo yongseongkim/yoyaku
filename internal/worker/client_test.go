@@ -357,12 +357,9 @@ func TestTranslatePassesCappedRecentTurnsAndExtractsReservationSummary(t *testin
 		t.Fatalf("unexpected translate result: %#v err=%v", tr, err)
 	}
 
-	sum, err := c.ExtractReservationSummary(t.Context(), []interpreter.Turn{
-		{Speaker: "shop", Text: "何名様でしょうか。"},
-		{Speaker: "user", Text: "4명이고 강유리입니다. 메밀 알레르기가 있어요."},
-	}, "gemma26b")
-	if err != nil || sum.Status != "requested" || sum.PartySize != "4명" || sum.Name != "강유리" || sum.PromptVersion != Prompts.SummaryVersion {
-		t.Fatalf("unexpected reservation summary: %+v err=%v", sum, err)
+	res, err := c.CompleteIdle(t.Context(), Prompts.Summary, `{"turns":[{"speaker":"user","text":"4명 강유리"}]}`, "gemma26b", 256)
+	if err != nil || !strings.Contains(res.Text, `"party_size":"4명"`) || !strings.Contains(res.Text, `"name":"강유리"`) {
+		t.Fatalf("unexpected idle completion result: %+v err=%v", res, err)
 	}
 
 	trOnly := fixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -370,10 +367,10 @@ func TestTranslatePassesCappedRecentTurnsAndExtractsReservationSummary(t *testin
 			modelReply(w, "translate")
 			return
 		}
-		t.Error("translation-only model should not be called for summary")
+		t.Error("translation-only model should not be called for idle completion")
 	})
-	if _, err := trOnly.ExtractReservationSummary(t.Context(), []interpreter.Turn{{Speaker: "user", Text: "2명"}}, "translate12b"); err == nil {
-		t.Fatal("translation-only model accepted for summary")
+	if _, err := trOnly.CompleteIdle(t.Context(), Prompts.Summary, `{"turns":[{"speaker":"user","text":"2명"}]}`, "translate12b", 256); err == nil {
+		t.Fatal("translation-only model accepted for idle completion")
 	}
 }
 

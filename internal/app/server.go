@@ -70,7 +70,7 @@ type Health struct {
 
 func New(ctx context.Context, root string, client *worker.Client) (*Server, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Server{ctx: ctx, cancel: cancel, root: root, client: client, Synthesize: synthesize}
+	s := &Server{ctx: ctx, cancel: cancel, root: root, client: client, Synthesize: SynthesizeWAV}
 	fixtures, err := reservation.Load(root)
 	if err != nil {
 		cancel()
@@ -513,7 +513,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		} else {
 			switch message.Type {
 			case "user.stop_output":
-				err = session.StopOutputWithReason(message.CommandID, message.Reason)
+				err = session.StopOutput(message.CommandID, message.Reason)
 			case "playback.cleared":
 				session.Cleared(message.CommandID)
 				err = nil
@@ -563,10 +563,6 @@ func (s *Server) Close() {
 }
 // SynthesizeWAV는 macOS Kyoko 음성으로 일본어 문장을 PCM16 WAV 바이트로 합성한다.
 func SynthesizeWAV(ctx context.Context, text string) ([]byte, error) {
-	return synthesize(ctx, text)
-}
-
-func synthesize(ctx context.Context, text string) ([]byte, error) {
 	if runtime.GOOS != "darwin" {
 		return nil, errors.New("Japanese synthesis requires macOS Kyoko")
 	}
