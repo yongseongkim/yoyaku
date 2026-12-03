@@ -814,12 +814,41 @@ func TestMultiChunkStreamingTTSCallsOnPhoneDeliveredOnceAndAutoBargeInPreservesA
 	if stats.BargeIns < 1 || stats.ClearsSent < 1 {
 		t.Fatalf("auto barge-in did not trigger clear: %+v", stats)
 	}
-	// 바지인 직후에도 방금 입력한 새 음성 프레임이 userBuf에 남아 있어야 한다.
-	bridge.mu.Lock()
-	hasAudio := bridge.userBuf.HasAudio()
-	bridge.mu.Unlock()
-	if !hasAudio {
-		t.Fatal("auto barge-in discarded new user speech frames")
+	// 바지인 직후 앞 300 ms 발화가 보존되어 있어야, 200 ms 음성만 덧붙여도 MinAudioMS(450 ms)를 넘어
+	// 새 세대(generation=1)에서 "4名です。"가 정상 확정·전달된다(버려졌다면 200 ms만으로는 전송되지 않는다).
+	for i := 0; i < 2; i++ {
+		if err := bridge.FeedUserPCM(voiceFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proc1 := waitEvent(t, bridge.Events(), "audio.processed", func(e interpreter.Event) bool { return e["track"] == "user" && e["sequence"] == int64(1) })
+	if proc1["reason"] != "processed" {
+		t.Fatalf("expected user-3 seq=1 to be processed, got %#v", proc1)
+	}
+	silenceFrame := make([]float32, 1600)
+	// 무음을 단계적으로 공급해 IntervalMS(350 ms)와 QuietFor(500 ms)·StableFor(350 ms)를 충족시킨다.
+	for i := 0; i < 4; i++ { // 400 ms 무음 -> seq=2 전송
+		if err := bridge.FeedUserPCM(silenceFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitEvent(t, bridge.Events(), "audio.processed", func(e interpreter.Event) bool { return e["track"] == "user" && e["sequence"] == int64(2) })
+	clock.Add(400)
+	for i := 0; i < 4; i++ { // 누적 800 ms 무음 (>= QuietFor 500 ms) -> seq=3 전송 및 R 확정
+		if err := bridge.FeedUserPCM(silenceFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mark3 string
+	select {
+	case mark3 = <-sink.markCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for generation-1 mark after barge-in")
+	}
+	bridge.HandlePhoneMark(mark3)
+	comp3 := waitEvent(t, bridge.Events(), "playback.completed", nil)
+	if comp3["text"] != "4名です。" || comp3["generation"] != 1 {
+		t.Fatalf("barge-in preserved speech did not complete on generation 1: %#v", comp3)
 	}
 }
 

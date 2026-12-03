@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -222,8 +223,8 @@ func TestInferenceQueueSerialBoundedAndCancelledPendingSkipped(t *testing.T) {
 	for q.pendingLen() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if _, err := q.do(ctx, func(context.Context) (any, error) { return nil, nil }); err == nil || !strings.Contains(err.Error(), "queue is full") {
-		t.Fatal("unbounded inference")
+	if _, err := q.do(ctx, func(context.Context) (any, error) { return nil, nil }); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("expected ErrQueueFull for unbounded inference, got %v", err)
 	}
 	stop()
 	close(release)

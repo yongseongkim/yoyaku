@@ -315,6 +315,9 @@ func (b *Bridge) SendUserAudio(meta interpreter.Audio, wav []byte) error {
 	if meta.Track != "user" {
 		return errors.New("user audio must use track=user")
 	}
+	b.mu.Lock()
+	b.userBuf.AdvancePast(meta.WindowID)
+	b.mu.Unlock()
 	return b.transcribeAndObserve(meta, wav)
 }
 

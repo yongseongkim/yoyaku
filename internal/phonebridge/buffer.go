@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 
 	"yoyaku/internal/interpreter"
 	"yoyaku/internal/pcm"
@@ -231,6 +233,22 @@ func (b *StreamBuffer) Consume(windowID string, throughSamples int) *AudioWindow
 		b.hasVoice = false
 	}
 	return b.pump()
+}
+
+// AdvancePast는 외부(브라우저 마이크 등)에서 이미 사용한 윈도우 번호보다
+// 내부 버퍼의 다음 윈도우 번호가 항상 크도록 맞춰 obsolete 드롭을 막는다.
+func (b *StreamBuffer) AdvancePast(windowID string) {
+	prefix := b.track + "-"
+	if !strings.HasPrefix(windowID, prefix) {
+		return
+	}
+	n, err := strconv.ParseInt(strings.TrimPrefix(windowID, prefix), 10, 64)
+	if err != nil || n < b.counter {
+		return
+	}
+	b.counter = n + 1
+	b.sequence = 0
+	b.inFlight = nil
 }
 
 // ReopenWindow는 자동 끼어들기(barge-in)로 이전 윈도우가 중단됐을 때,
