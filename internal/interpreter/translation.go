@@ -206,15 +206,13 @@ func (s *Session) drainUser() {
 		Target: "ja-JP",
 		Recent: item.recent,
 	}
-	streamBackend, canStream := s.backend.(StreamingBackend)
-	useStream := s.opts.StreamTTS && canStream
 	go func() {
 		defer cancel()
-		if useStream {
-			var splitter clauseSplitter
-			var built strings.Builder
-			chunkIndex := 0
-			result, err := streamBackend.TranslateStream(ctx, input, s.model, func(delta string) {
+		var splitter clauseSplitter
+		var built strings.Builder
+		chunkIndex := 0
+		if s.opts.StreamTTS {
+			input.OnDelta = func(delta string) {
 				chunks := splitter.Push(delta)
 				if len(chunks) == 0 {
 					return
@@ -228,43 +226,8 @@ func (s *Session) drainUser() {
 					}
 					chunkIndex++
 				}
-			})
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if s.closed || s.userJob != job || s.generation != job.generation {
-				return
 			}
-			if err != nil || ctx.Err() != nil || !validText(result.Text) {
-				s.userJob = nil
-				s.userBlocked = true
-				s.recovery("user", "translation_error", "번역에 실패해 일본어 출력이 멈췄습니다. 원문을 확인하고 일본어 음성 중단을 눌러 다시 말해 주세요.")
-				return
-			}
-			tail := splitter.Flush()
-			warnings := mergeWarnings(CheckASRSuspicion("user", item.text), CheckTranslationNumbers(item.text, result.Text))
-			if len(tail) == 0 && chunkIndex == 0 {
-				tail = []string{result.Text}
-			}
-			for i, ch := range tail {
-				built.WriteString(ch)
-				isLast := i == len(tail)-1
-				var chunkWarnings []Warning
-				full := built.String()
-				if isLast {
-					chunkWarnings = warnings
-					full = result.Text
-				}
-				if !s.emitUserTTSLocked(item, job, chunkIndex, ch, full, isLast, chunkWarnings) {
-					s.userJob = nil
-					return
-				}
-				chunkIndex++
-			}
-			s.userJob = nil
-			s.drainUser()
-			return
 		}
-
 		result, err := s.backend.Translate(ctx, input, s.model)
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -277,10 +240,29 @@ func (s *Session) drainUser() {
 			s.recovery("user", "translation_error", "번역에 실패해 일본어 출력이 멈췄습니다. 원문을 확인하고 일본어 음성 중단을 눌러 다시 말해 주세요.")
 			return
 		}
+		tail := splitter.Flush()
 		warnings := mergeWarnings(CheckASRSuspicion("user", item.text), CheckTranslationNumbers(item.text, result.Text))
-		if !s.emitUserTTSLocked(item, job, 0, result.Text, result.Text, true, warnings) {
-			s.userJob = nil
-			return
+		if len(tail) == 0 {
+			if chunkIndex == 0 {
+				tail = []string{result.Text}
+			} else if rest := strings.TrimSpace(strings.TrimPrefix(result.Text, built.String())); rest != "" {
+				tail = []string{rest}
+			}
+		}
+		for i, ch := range tail {
+			built.WriteString(ch)
+			isLast := i == len(tail)-1
+			var chunkWarnings []Warning
+			full := built.String()
+			if isLast {
+				chunkWarnings = warnings
+				full = result.Text
+			}
+			if !s.emitUserTTSLocked(item, job, chunkIndex, ch, full, isLast, chunkWarnings) {
+				s.userJob = nil
+				return
+			}
+			chunkIndex++
 		}
 		s.userJob = nil
 		s.drainUser()

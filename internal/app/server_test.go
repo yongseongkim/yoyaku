@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -401,5 +402,22 @@ func TestPhoneBridgeSessionLockBlocksCompetingModes(t *testing.T) {
 	release()
 	if resp := h.post(t, "/api/translate", map[string]string{"track": "user", "text": "두 명입니다."}); resp.StatusCode != 200 {
 		t.Fatalf("rehearsal remained blocked after release: %d", resp.StatusCode)
+	}
+}
+
+func TestAcquireLiveSessionReturnsSentinelErrors(t *testing.T) {
+	h := apiSetup(t)
+	release, _, err := h.app.AcquireLiveSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.app.AcquireLiveSession(t.Context()); !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("expected ErrSessionBusy while active, got %v", err)
+	}
+	release()
+
+	h.app.Close()
+	if _, _, err := h.app.AcquireLiveSession(t.Context()); !errors.Is(err, ErrServerClosed) {
+		t.Fatalf("expected ErrServerClosed after Close, got %v", err)
 	}
 }

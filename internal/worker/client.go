@@ -50,23 +50,6 @@ type ShopTurn struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 }
-
-// ReservationSummary는 확정된 대화에서 유휴 시점에만 추출하는 사용자 참고용 예약 정보 요약이다.
-// 통역기 바깥에서 동작하며 예약을 대신 확정하지 않는다.
-type ReservationSummary struct {
-	Status             string  `json:"status"`
-	Date               string  `json:"date"`
-	Time               string  `json:"time"`
-	PartySize          string  `json:"party_size"`
-	Seating            string  `json:"seating"`
-	Name               string  `json:"name"`
-	Phone              string  `json:"phone"`
-	Allergies          string  `json:"allergies"`
-	CancellationPolicy string  `json:"cancellation_policy"`
-	Notes              string  `json:"notes"`
-	PromptVersion      string  `json:"prompt_version,omitempty"`
-	LatencyMS          float64 `json:"latency_ms,omitempty"`
-}
 type Client struct {
 	HTTP                          *http.Client
 	LLMURL, SpeechURL, ControlURL string
@@ -189,7 +172,7 @@ func (c *Client) Judge(ctx context.Context, input interpreter.ChunkInput, expect
 	if len(previous) > 1000 {
 		input.Previous = string(previous[len(previous)-1000:])
 	}
-	return c.infer(ctx, input, Prompts.Chunk, 4, expected, true, Prompts.ChunkVersion, enqueueOptions{priority: priorityJudge})
+	return c.infer(ctx, input, Prompts.Chunk, 4, expected, true, Prompts.ChunkVersion, enqueueOptions{priority: priorityJudge}, nil)
 }
 
 func trimRecentTurns(turns []interpreter.Turn) []interpreter.Turn {
@@ -217,11 +200,15 @@ func trimRecentTurns(turns []interpreter.Turn) []interpreter.Turn {
 	return out
 }
 
+// Translate는 문장을 번역한다. input.OnDelta가 설정되어 있고 범용 모델이 활성 상태면
+// llama-server SSE 스트리밍(stream: true)으로 토큰을 실시간 전달한다.
 func (c *Client) Translate(ctx context.Context, input interpreter.TranslationInput, expected string) (interpreter.Result, error) {
 	prompt, ok := Prompts.Translations[input.Source+":"+input.Target]
 	if !ok || strings.TrimSpace(input.Text) == "" || utf8.RuneCountInString(input.Text) > 8192 {
 		return interpreter.Result{}, errors.New("Invalid translation source")
 	}
+	onDelta := input.OnDelta
+	input.OnDelta = nil
 	input.Recent = trimRecentTurns(input.Recent)
 	opts := enqueueOptions{priority: priorityFinalCaption}
 	if input.Provisional {
@@ -229,216 +216,17 @@ func (c *Client) Translate(ctx context.Context, input interpreter.TranslationInp
 	} else if input.Target == "ja-JP" {
 		opts = enqueueOptions{priority: priorityUserCommit}
 	}
-	return c.infer(ctx, input, prompt, 512, expected, false, Prompts.TranslationVersion, opts)
+	return c.infer(ctx, input, prompt, 512, expected, false, Prompts.TranslationVersion, opts, onDelta)
 }
 
-// TranslateStream은 llama-server의 SSE 스트리밍(stream: true)으로 번역 토큰을 실시간 수신해 onDelta로 흘려보낸다.
-// 서버가 일반 JSON으로 응답하는 테스트 환경이나 번역 전용 프로파일에서는 자동으로 단건 JSON 경로로 호환 동작한다.
-func (c *Client) TranslateStream(ctx context.Context, input interpreter.TranslationInput, expected string, onDelta func(delta string)) (interpreter.Result, error) {
-	prompt, ok := Prompts.Translations[input.Source+":"+input.Target]
-	if !ok || strings.TrimSpace(input.Text) == "" || utf8.RuneCountInString(input.Text) > 8192 {
-		return interpreter.Result{}, errors.New("Invalid translation source")
+// CompleteIdle은 실시간 통역 큐가 완전히 유휴일 때만 범용 로컬 LLM에 시스템·사용자 프롬프트 완료를 요청한다.
+// 통역 외 부가 기능(예: 사용자 참고용 예약 정보 메모 추출)에서 호출하며, 큐가 바쁘면 interpreter.ErrDeferred를 반환한다.
+func (c *Client) CompleteIdle(ctx context.Context, systemPrompt, userContent, expected string, maxTokens int) (interpreter.Result, error) {
+	if strings.TrimSpace(systemPrompt) == "" || strings.TrimSpace(userContent) == "" {
+		return interpreter.Result{}, errors.New("Empty idle completion input")
 	}
-	input.Recent = trimRecentTurns(input.Recent)
-	opts := enqueueOptions{priority: priorityFinalCaption}
-	if input.Provisional {
-		opts = enqueueOptions{priority: priorityProvisional, skipIfHigherQueued: true}
-	} else if input.Target == "ja-JP" {
-		opts = enqueueOptions{priority: priorityUserCommit}
-	}
-	value, err := c.llm.doWith(ctx, opts, func(ctx context.Context) (any, error) {
-		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		defer cancel()
-		started := time.Now()
-		model, err := c.Model(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if expected != "" && model.Profile != expected {
-			return nil, errors.New("Model changed; restart interpretation")
-		}
-		if model.TranslationOnly {
-			return nil, errors.New("Selected model supports translation only")
-		}
-		payload, err := marshal(input)
-		if err != nil {
-			return nil, err
-		}
-		body := map[string]any{
-			"model":                "default_model",
-			"stream":               true,
-			"temperature":          0,
-			"seed":                 0,
-			"max_tokens":           512,
-			"chat_template_kwargs": map[string]bool{"enable_thinking": false},
-			"messages": []map[string]string{
-				{"role": "system", "content": prompt},
-				{"role": "user", "content": string(payload)},
-			},
-		}
-		data, err := marshal(body)
-		if err != nil {
-			return nil, err
-		}
-		req, err := http.NewRequestWithContext(ctx, "POST", c.LLMURL+"/v1/chat/completions", bytes.NewReader(data))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream, application/json")
-		if c.key != "" {
-			req.Header.Set("Authorization", "Bearer "+c.key)
-		}
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("Local worker HTTP %d", resp.StatusCode)
-		}
-
-		var full strings.Builder
-		finishReason := ""
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		if strings.Contains(ct, "text/event-stream") {
-			scanner := bufio.NewScanner(io.LimitReader(resp.Body, 2*1024*1024))
-			scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-			for scanner.Scan() {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				line := strings.TrimSpace(scanner.Text())
-				if line == "" || strings.HasPrefix(line, ":") {
-					continue
-				}
-				if !strings.HasPrefix(line, "data:") {
-					continue
-				}
-				raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				if raw == "" {
-					continue
-				}
-				if raw == "[DONE]" {
-					break
-				}
-				var chunk struct {
-					Choices []struct {
-						Delta struct {
-							Content string `json:"content"`
-						} `json:"delta"`
-						Message struct {
-							Content string `json:"content"`
-						} `json:"message"`
-						Finish string `json:"finish_reason"`
-					} `json:"choices"`
-				}
-				if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
-					return nil, err
-				}
-				if len(chunk.Choices) == 0 {
-					continue
-				}
-				choice := chunk.Choices[0]
-				if choice.Finish != "" {
-					finishReason = choice.Finish
-				}
-				delta := choice.Delta.Content
-				if delta == "" {
-					delta = choice.Message.Content
-				}
-				if delta != "" {
-					if full.Len()+len(delta) > 16000 {
-						return nil, errors.New("Invalid or truncated model response")
-					}
-					full.WriteString(delta)
-					if onDelta != nil && ctx.Err() == nil {
-						onDelta(delta)
-					}
-				}
-			}
-			if err := scanner.Err(); err != nil {
-				return nil, err
-			}
-		} else {
-			// 일반 JSON 응답 서버(테스트 목 등)와의 호환 경로
-			raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024+1))
-			if err != nil {
-				return nil, err
-			}
-			if len(raw) > 2*1024*1024 {
-				return nil, errors.New("Oversized worker response")
-			}
-			var response struct {
-				Choices []struct {
-					Message struct {
-						Content string `json:"content"`
-					} `json:"message"`
-					Finish string `json:"finish_reason"`
-				} `json:"choices"`
-			}
-			if err := json.Unmarshal(raw, &response); err != nil {
-				return nil, err
-			}
-			if len(response.Choices) != 1 {
-				return nil, errors.New("Missing model response")
-			}
-			choice := response.Choices[0]
-			finishReason = choice.Finish
-			text := strings.TrimSpace(choice.Message.Content)
-			if text != "" {
-				full.WriteString(text)
-				if onDelta != nil && ctx.Err() == nil {
-					onDelta(text)
-				}
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		text := strings.TrimSpace(full.String())
-		if text == "" || len(text) > 16000 || finishReason == "length" {
-			return nil, errors.New("Invalid or truncated model response")
-		}
-		after, err := c.Model(ctx)
-		if err != nil || after.Profile != model.Profile {
-			return nil, errors.New("Model changed during inference")
-		}
-		return interpreter.Result{
-			Text:          text,
-			PromptVersion: Prompts.TranslationVersion,
-			LatencyMS:     float64(time.Since(started).Microseconds()) / 1000,
-		}, nil
-	})
-	if err != nil {
-		return interpreter.Result{}, err
-	}
-	return value.(interpreter.Result), nil
-}
-
-// ExtractReservationSummary는 확정된 대화 이력에서 날짜·시각·인원·좌석·성함·취소 규정·확정 언급 여부를
-// 사용자 참고용 JSON으로 추출한다. 실시간 통역을 방해하지 않도록 추론 큐가 완전히 유휴일 때만 실행한다.
-func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpreter.Turn, expected string) (ReservationSummary, error) {
-	if len(turns) == 0 {
-		return ReservationSummary{}, errors.New("Empty dialogue turns")
-	}
-	if len(turns) > 20 {
-		turns = turns[len(turns)-20:]
-	}
-	clean := make([]interpreter.Turn, 0, len(turns))
-	for _, t := range turns {
-		text := strings.TrimSpace(t.Text)
-		if text == "" || (t.Speaker != "shop" && t.Speaker != "user") {
-			continue
-		}
-		r := []rune(text)
-		if len(r) > 400 {
-			text = string(r[:400])
-		}
-		clean = append(clean, interpreter.Turn{Speaker: t.Speaker, Text: text})
-	}
-	if len(clean) == 0 {
-		return ReservationSummary{}, errors.New("Empty dialogue turns")
+	if maxTokens <= 0 {
+		maxTokens = 256
 	}
 	value, err := c.llm.doWith(ctx, enqueueOptions{priority: prioritySummary, onlyWhenIdle: true}, func(ctx context.Context) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -449,25 +237,21 @@ func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpre
 			return nil, err
 		}
 		if expected != "" && model.Profile != expected {
-			return nil, errors.New("Model changed during reservation summary")
+			return nil, errors.New("Model changed during idle completion")
 		}
 		if model.TranslationOnly {
 			return nil, errors.New("Selected model supports translation only")
-		}
-		payload, err := marshal(map[string]any{"turns": clean})
-		if err != nil {
-			return nil, err
 		}
 		body := map[string]any{
 			"model":                "default_model",
 			"stream":               false,
 			"temperature":          0,
 			"seed":                 0,
-			"max_tokens":           256,
+			"max_tokens":           maxTokens,
 			"chat_template_kwargs": map[string]bool{"enable_thinking": false},
 			"messages": []map[string]string{
-				{"role": "system", "content": Prompts.Summary},
-				{"role": "user", "content": string(payload)},
+				{"role": "system", "content": systemPrompt},
+				{"role": "user", "content": userContent},
 			},
 		}
 		data, err := marshal(body)
@@ -485,67 +269,21 @@ func (c *Client) ExtractReservationSummary(ctx context.Context, turns []interpre
 			return nil, err
 		}
 		if len(response.Choices) != 1 {
-			return nil, errors.New("Missing reservation summary response")
-		}
-		summary, err := parseReservationSummary(response.Choices[0].Message.Content)
-		if err != nil {
-			return nil, err
+			return nil, errors.New("Missing idle completion response")
 		}
 		after, err := c.Model(ctx)
 		if err != nil || after.Profile != model.Profile {
-			return nil, errors.New("Model changed during reservation summary")
+			return nil, errors.New("Model changed during idle completion")
 		}
-		summary.PromptVersion = Prompts.SummaryVersion
-		summary.LatencyMS = float64(time.Since(started).Microseconds()) / 1000
-		return summary, nil
+		return interpreter.Result{
+			Text:      strings.TrimSpace(response.Choices[0].Message.Content),
+			LatencyMS: float64(time.Since(started).Microseconds()) / 1000,
+		}, nil
 	})
 	if err != nil {
-		return ReservationSummary{}, err
+		return interpreter.Result{}, err
 	}
-	return value.(ReservationSummary), nil
-}
-
-func parseReservationSummary(raw string) (ReservationSummary, error) {
-	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(s, "```") {
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = s[nl+1:]
-		}
-		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
-	}
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start < 0 || end <= start {
-		return ReservationSummary{}, errors.New("Invalid reservation summary JSON")
-	}
-	var out ReservationSummary
-	if err := json.Unmarshal([]byte(s[start:end+1]), &out); err != nil {
-		return ReservationSummary{}, err
-	}
-	switch strings.TrimSpace(out.Status) {
-	case "unconfirmed", "requested", "waitlist", "confirmed_by_shop", "cancelled":
-		out.Status = strings.TrimSpace(out.Status)
-	default:
-		out.Status = "unconfirmed"
-	}
-	trimField := func(v string) string {
-		v = strings.TrimSpace(v)
-		r := []rune(v)
-		if len(r) > 120 {
-			return string(r[:120])
-		}
-		return v
-	}
-	out.Date = trimField(out.Date)
-	out.Time = trimField(out.Time)
-	out.PartySize = trimField(out.PartySize)
-	out.Seating = trimField(out.Seating)
-	out.Name = trimField(out.Name)
-	out.Phone = trimField(out.Phone)
-	out.Allergies = trimField(out.Allergies)
-	out.CancellationPolicy = trimField(out.CancellationPolicy)
-	out.Notes = trimField(out.Notes)
-	return out, nil
+	return value.(interpreter.Result), nil
 }
 
 // ShopReply는 통역기 바깥의 모의 매장 직원 테스트에서만 호출한다.
@@ -617,9 +355,13 @@ func NativePrompt(text, source, target string) string {
 	from, to := names[source], names[target]
 	return fmt.Sprintf("<start_of_turn>user\nYou are a professional %s (%s) to %s (%s) translator. Your goal is to accurately convey the meaning and nuances of the original %s text while adhering to %s grammar, vocabulary, and cultural sensitivities.\nProduce only the %s translation, without any additional explanations or commentary. Please translate the following %s text into %s:\n\n\n%s<end_of_turn>\n<start_of_turn>model\n", from[0], from[1], to[0], to[1], from[0], to[0], to[0], from[0], to[0], strings.TrimSpace(text))
 }
-func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens int, expected string, judge bool, version string, opts enqueueOptions) (interpreter.Result, error) {
+func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens int, expected string, judge bool, version string, opts enqueueOptions, onDelta func(string)) (interpreter.Result, error) {
 	value, err := c.llm.doWith(ctx, opts, func(ctx context.Context) (any, error) {
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		timeout := 10 * time.Second
+		if onDelta != nil {
+			timeout = 12 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		started := time.Now()
 		model, err := c.Model(ctx)
@@ -632,7 +374,8 @@ func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens 
 		if judge && model.TranslationOnly {
 			return nil, errors.New("Selected model supports translation only")
 		}
-		body := map[string]any{"model": "default_model", "stream": false, "temperature": 0, "seed": 0, "max_tokens": maxTokens, "chat_template_kwargs": map[string]bool{"enable_thinking": false}}
+		streaming := !judge && onDelta != nil && !model.TranslationOnly && c.Profiles[model.Profile].TranslationTemplate != "hy-mt1.5"
+		body := map[string]any{"model": "default_model", "stream": streaming, "temperature": 0, "seed": 0, "max_tokens": maxTokens, "chat_template_kwargs": map[string]bool{"enable_thinking": false}}
 		path := "/v1/chat/completions"
 		switch {
 		case c.Profiles[model.Profile].TranslationTemplate == "hy-mt1.5":
@@ -658,33 +401,48 @@ func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens 
 		if err != nil {
 			return nil, err
 		}
-		var response struct {
-			Choices []struct {
-				Text    string `json:"text"`
-				Message struct {
-					Content string `json:"content"`
-				} `json:"message"`
-				Finish string `json:"finish_reason"`
-			} `json:"choices"`
+		var text, finishReason string
+		if streaming {
+			text, finishReason, err = c.postChatStream(ctx, c.LLMURL+path, data, onDelta)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			var response struct {
+				Choices []struct {
+					Text    string `json:"text"`
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
+					Finish string `json:"finish_reason"`
+				} `json:"choices"`
+			}
+			if err = c.request(ctx, "POST", c.LLMURL+path, data, map[string]string{"Content-Type": "application/json"}, &response); err != nil {
+				return nil, err
+			}
+			if len(response.Choices) != 1 {
+				return nil, errors.New("Missing model response")
+			}
+			choice := response.Choices[0]
+			finishReason = choice.Finish
+			text = choice.Message.Content
+			if path == "/v1/completions" {
+				text = choice.Text
+			}
+			text = strings.TrimSpace(text)
+			if onDelta != nil && text != "" && ctx.Err() == nil {
+				onDelta(text)
+			}
 		}
-		if err = c.request(ctx, "POST", c.LLMURL+path, data, map[string]string{"Content-Type": "application/json"}, &response); err != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(response.Choices) != 1 {
-			return nil, errors.New("Missing model response")
-		}
-		choice := response.Choices[0]
-		text := choice.Message.Content
-		if path == "/v1/completions" {
-			text = choice.Text
-		}
-		text = strings.TrimSpace(text)
 		if judge {
 			if _, err := decision.ParseLabel(text); err != nil {
 				return nil, err
 			}
 		}
-		if text == "" || len(text) > 16000 || (!judge && choice.Finish == "length") || (judge && text != "R" && text != "W") {
+		if text == "" || len(text) > 16000 || (!judge && finishReason == "length") || (judge && text != "R" && text != "W") {
 			return nil, errors.New("Invalid or truncated model response")
 		}
 		after, err := c.Model(ctx)
@@ -697,4 +455,116 @@ func (c *Client) infer(ctx context.Context, input any, prompt string, maxTokens 
 		return interpreter.Result{}, err
 	}
 	return value.(interpreter.Result), nil
+}
+
+// postChatStream은 llama-server의 SSE 응답을 토큰 단위로 읽어 onDelta로 흘려보낸다.
+// 일반 JSON 응답 서버(테스트 목 등)를 만나면 단건 JSON으로 파싱해 한 번에 전달한다.
+func (c *Client) postChatStream(ctx context.Context, url string, data []byte, onDelta func(string)) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(data))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream, application/json")
+	if c.key != "" {
+		req.Header.Set("Authorization", "Bearer "+c.key)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", fmt.Errorf("Local worker HTTP %d", resp.StatusCode)
+	}
+
+	var full strings.Builder
+	finishReason := ""
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		scanner := bufio.NewScanner(io.LimitReader(resp.Body, 2*1024*1024))
+		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for scanner.Scan() {
+			if err := ctx.Err(); err != nil {
+				return "", "", err
+			}
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if raw == "" {
+				continue
+			}
+			if raw == "[DONE]" {
+				break
+			}
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content string `json:"content"`
+					} `json:"delta"`
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
+					Finish string `json:"finish_reason"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
+				return "", "", err
+			}
+			if len(chunk.Choices) == 0 {
+				continue
+			}
+			choice := chunk.Choices[0]
+			if choice.Finish != "" {
+				finishReason = choice.Finish
+			}
+			delta := choice.Delta.Content
+			if delta == "" {
+				delta = choice.Message.Content
+			}
+			if delta != "" {
+				if full.Len()+len(delta) > 16000 {
+					return "", "", errors.New("Invalid or truncated model response")
+				}
+				full.WriteString(delta)
+				if onDelta != nil && ctx.Err() == nil {
+					onDelta(delta)
+				}
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			return "", "", err
+		}
+		return strings.TrimSpace(full.String()), finishReason, nil
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024+1))
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) > 2*1024*1024 {
+		return "", "", errors.New("Oversized worker response")
+	}
+	var response struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			Finish string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return "", "", err
+	}
+	if len(response.Choices) != 1 {
+		return "", "", errors.New("Missing model response")
+	}
+	choice := response.Choices[0]
+	text := strings.TrimSpace(choice.Message.Content)
+	if text != "" && onDelta != nil && ctx.Err() == nil {
+		onDelta(text)
+	}
+	return text, choice.Finish, nil
 }

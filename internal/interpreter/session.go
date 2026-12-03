@@ -103,6 +103,44 @@ func windowNumber(meta Audio) (int64, error) {
 	}
 	return n, nil
 }
+func (s *Session) emitProcessedLocked(meta Audio, reason string) {
+	s.emit(Event{"type": "audio.processed", "track": meta.Track, "window_id": meta.WindowID, "sequence": meta.Sequence, "reason": reason})
+}
+
+// prepareWindowLocked는 Audio와 Observe가 공유하는 윈도우 연속성·중복·샘플 단조 증가 검증을 수행한다.
+// ok가 false이고 err가 nil이면 이미 처리된(obsolete/busy/duplicate) 입력이므로 즉시 반환하면 된다.
+func (s *Session) prepareWindowLocked(meta Audio, n int64) (w *window, ok bool, err error) {
+	if s.closed || s.ctx.Err() != nil {
+		return nil, false, nil
+	}
+	if n <= s.retired[meta.Track] {
+		s.emitProcessedLocked(meta, "obsolete")
+		return nil, false, nil
+	}
+	if s.working[meta.Track] {
+		s.emitProcessedLocked(meta, "busy")
+		return nil, false, nil
+	}
+	w = s.windows[meta.Track]
+	if w != nil && w.id != meta.WindowID {
+		return nil, false, errors.New("Unconsumed audio must be continued or explicitly discarded")
+	}
+	if w == nil {
+		w = &window{id: meta.WindowID, number: n, first: map[string]time.Time{}, denied: map[string]bool{}}
+		s.windows[meta.Track] = w
+	}
+	if meta.Sequence <= w.sequence {
+		s.emitProcessedLocked(meta, "duplicate")
+		return nil, false, nil
+	}
+	if meta.Samples < w.samples {
+		return nil, false, errors.New("Audio cannot shrink without consumption")
+	}
+	w.sequence = meta.Sequence
+	w.samples = meta.Samples
+	return w, true, nil
+}
+
 func (s *Session) Audio(meta Audio, wav []byte) error {
 	n, err := windowNumber(meta)
 	if err != nil {
@@ -110,37 +148,10 @@ func (s *Session) Audio(meta Audio, wav []byte) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return nil
+	w, ok, err := s.prepareWindowLocked(meta, n)
+	if err != nil || !ok {
+		return err
 	}
-	processed := func(reason string) {
-		s.emit(Event{"type": "audio.processed", "track": meta.Track, "window_id": meta.WindowID, "sequence": meta.Sequence, "reason": reason})
-	}
-	if n <= s.retired[meta.Track] {
-		processed("obsolete")
-		return nil
-	}
-	if s.working[meta.Track] {
-		processed("busy")
-		return nil
-	}
-	w := s.windows[meta.Track]
-	if w != nil && w.id != meta.WindowID {
-		return errors.New("Unconsumed audio must be continued or explicitly discarded")
-	}
-	if w == nil {
-		w = &window{id: meta.WindowID, number: n, first: map[string]time.Time{}, denied: map[string]bool{}}
-		s.windows[meta.Track] = w
-	}
-	if meta.Sequence <= w.sequence {
-		processed("duplicate")
-		return nil
-	}
-	if meta.Samples < w.samples {
-		return errors.New("Audio cannot shrink without consumption")
-	}
-	w.sequence = meta.Sequence
-	w.samples = meta.Samples
 	s.working[meta.Track] = true
 	ctx, cancel := context.WithTimeout(s.ctx, s.opts.Deadline)
 	go func() {
@@ -162,7 +173,7 @@ func (s *Session) Audio(meta Audio, wav []byte) error {
 		if s.windows[meta.Track] == w {
 			s.applyRecognitionLocked(meta, w, r, err)
 		}
-		processed("processed")
+		s.emitProcessedLocked(meta, "processed")
 	}()
 	return nil
 }
@@ -176,39 +187,12 @@ func (s *Session) Observe(meta Audio, r Recognition) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.ctx.Err() != nil {
-		return nil
+	w, ok, err := s.prepareWindowLocked(meta, n)
+	if err != nil || !ok {
+		return err
 	}
-	processed := func(reason string) {
-		s.emit(Event{"type": "audio.processed", "track": meta.Track, "window_id": meta.WindowID, "sequence": meta.Sequence, "reason": reason})
-	}
-	if n <= s.retired[meta.Track] {
-		processed("obsolete")
-		return nil
-	}
-	if s.working[meta.Track] {
-		processed("busy")
-		return nil
-	}
-	w := s.windows[meta.Track]
-	if w != nil && w.id != meta.WindowID {
-		return errors.New("Unconsumed audio must be continued or explicitly discarded")
-	}
-	if w == nil {
-		w = &window{id: meta.WindowID, number: n, first: map[string]time.Time{}, denied: map[string]bool{}}
-		s.windows[meta.Track] = w
-	}
-	if meta.Sequence <= w.sequence {
-		processed("duplicate")
-		return nil
-	}
-	if meta.Samples < w.samples {
-		return errors.New("Audio cannot shrink without consumption")
-	}
-	w.sequence = meta.Sequence
-	w.samples = meta.Samples
 	s.applyRecognitionLocked(meta, w, r, nil)
-	processed("processed")
+	s.emitProcessedLocked(meta, "processed")
 	return nil
 }
 
@@ -420,12 +404,8 @@ func (s *Session) commit(track string, w *window, c candidate) {
 	s.windows[track] = nil
 	s.emit(Event{"type": "audio.consume", "track": track, "window_id": w.id, "through_samples": through})
 }
-func (s *Session) StopOutput(id string) error {
-	return s.StopOutputWithReason(id, "user_requested")
-}
-
-// StopOutputWithReason은 지정한 사유(user_requested | barge_in 등)로 진행 중인 사용자 출력 세대를 무효화하고 playback.clear를 보낸다.
-func (s *Session) StopOutputWithReason(id, reason string) error {
+// StopOutput은 지정한 사유(user_requested | barge_in 등)로 진행 중인 사용자 출력 세대를 무효화하고 playback.clear를 보낸다.
+func (s *Session) StopOutput(id, reason string) error {
 	if reason == "" {
 		reason = "user_requested"
 	}

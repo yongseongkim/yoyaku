@@ -222,11 +222,16 @@ func InstallRuntimes(ctx context.Context, root string, out io.Writer) error {
 		if err == nil {
 			old := dir + ".old"
 			_ = os.RemoveAll(old)
+			movedOld := false
 			if _, e := os.Stat(dir); e == nil {
 				err = os.Rename(dir, old)
+				movedOld = err == nil
 			}
 			if err == nil {
 				err = os.Rename(stage, dir)
+				if err != nil && movedOld {
+					_ = os.Rename(old, dir)
+				}
 			}
 			if err == nil {
 				_ = os.RemoveAll(old)

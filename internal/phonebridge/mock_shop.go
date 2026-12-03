@@ -17,17 +17,9 @@ type ShopTurn struct {
 	Content string `json:"content"`
 }
 
-// ShopResponder는 설정된 매장 상황을 바탕으로 손님의 일본어 발화에 응답할 매장 직원 대사를 생성하는 인터페이스다.
+// ShopReplyFunc는 설정된 매장 상황을 바탕으로 손님의 일본어 발화에 응답할 매장 직원 대사를 생성하는 함수 타입이다.
 // 실제 통화 상대(Twilio)를 대신하는 테스트 전용 모의 상대역에서만 사용한다.
-type ShopResponder interface {
-	Reply(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error)
-}
-
-type ShopResponderFunc func(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error)
-
-func (f ShopResponderFunc) Reply(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error) {
-	return f(ctx, systemPrompt, history)
-}
+type ShopReplyFunc func(ctx context.Context, systemPrompt string, history []ShopTurn) (string, error)
 
 type ShopScenario struct {
 	ID          string `json:"id"`
@@ -101,7 +93,7 @@ func buildShopSystemPrompt(situation string) string {
 type MockShopPeer struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
-	responder    ShopResponder
+	reply        ShopReplyFunc
 	synth        Synthesizer
 	line         *LocalPhone
 	systemPrompt string
@@ -129,7 +121,7 @@ func (p *MockShopPeer) getRecorder() *SessionRecorder {
 	return rec
 }
 
-func NewMockShopPeer(parent context.Context, scenarioID, customSituation string, responder ShopResponder, synth Synthesizer, line *LocalPhone, emit func(interpreter.Event)) *MockShopPeer {
+func NewMockShopPeer(parent context.Context, scenarioID, customSituation string, reply ShopReplyFunc, synth Synthesizer, line *LocalPhone, emit func(interpreter.Event)) *MockShopPeer {
 	ctx, cancel := context.WithCancel(parent)
 	preset := findShopScenario(scenarioID)
 	situation := strings.TrimSpace(customSituation)
@@ -139,7 +131,7 @@ func NewMockShopPeer(parent context.Context, scenarioID, customSituation string,
 	p := &MockShopPeer{
 		ctx:          ctx,
 		cancel:       cancel,
-		responder:    responder,
+		reply:        reply,
 		synth:        synth,
 		line:         line,
 		systemPrompt: buildShopSystemPrompt(situation),
@@ -211,7 +203,7 @@ func (p *MockShopPeer) replyLoop() {
 }
 
 func (p *MockShopPeer) handleTurn(customerText string) {
-	if p.responder == nil {
+	if p.reply == nil {
 		return
 	}
 	p.mu.Lock()
@@ -240,7 +232,7 @@ func (p *MockShopPeer) handleTurn(customerText string) {
 
 	replyCtx, cancel := context.WithTimeout(p.ctx, 25*time.Second)
 	started := time.Now()
-	reply, err := p.responder.Reply(replyCtx, p.systemPrompt, historyCopy)
+	reply, err := p.reply(replyCtx, p.systemPrompt, historyCopy)
 	latency := time.Since(started).Milliseconds()
 	cancel()
 	if err != nil {

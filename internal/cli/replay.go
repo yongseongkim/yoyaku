@@ -10,7 +10,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 	"yoyaku/internal/pcm"
+	"yoyaku/internal/phonebridge"
 )
 
 type replayConfig struct {
@@ -36,193 +36,6 @@ type replayConfig struct {
 	OutPath      string
 	MinPace      time.Duration
 	SettleWait   time.Duration
-}
-
-type windowPayload struct {
-	Track    string
-	WindowID string
-	Sequence int
-	Samples  int
-	QuietMS  int
-	WAV      []byte
-	Quiet    bool
-}
-
-// streamBuffer는 브라우저 public/continuous-audio.js의 ContinuousAudioBuffer 동작을 Go에서 재현한다.
-// 유성 구간 감지, 프리버퍼, 900 ms 간격 누적 전송, 무음 확인 상한, audio.consume 시 앞부분 덜어내기를 같은 규칙으로 수행한다.
-type streamBuffer struct {
-	track         string
-	intervalMS    float64
-	maxMS         float64
-	counter       int
-	sequence      int
-	chunks        [][]float32
-	pre           [][]float32
-	frames        int
-	clockMS       float64
-	lastVoiceMS   float64
-	hasVoice      bool
-	voicedMS      float64
-	lastSentMS    float64
-	confirmations int
-	inFlight      *windowPayload
-	closed        bool
-	limitErr      error
-}
-
-func newStreamBuffer(track string, intervalMS int) *streamBuffer {
-	if intervalMS < 100 {
-		intervalMS = 900
-	}
-	return &streamBuffer{
-		track:      track,
-		intervalMS: float64(intervalMS),
-		maxMS:      20000,
-		counter:    1,
-		lastSentMS: math.Inf(-1),
-	}
-}
-
-func (b *streamBuffer) id() string { return fmt.Sprintf("%s-%d", b.track, b.counter) }
-
-func frameRMS(samples []float32) float64 {
-	if len(samples) == 0 {
-		return 0
-	}
-	var sum float64
-	for _, s := range samples {
-		sum += float64(s) * float64(s)
-	}
-	return math.Sqrt(sum / float64(len(samples)))
-}
-
-func (b *streamBuffer) add(samples []float32) (*windowPayload, error) {
-	if b.closed || len(samples) == 0 {
-		return nil, b.limitErr
-	}
-	ms := float64(len(samples)) / 16.0
-	b.clockMS += ms
-	voiced := frameRMS(samples) >= 0.012
-	if b.frames == 0 && !voiced {
-		b.pre = append(b.pre, samples)
-		if len(b.pre) > 3 {
-			b.pre = b.pre[1:]
-		}
-		return nil, nil
-	}
-	if b.frames == 0 {
-		b.chunks = append(b.chunks[:0], b.pre...)
-		b.pre = nil
-		for _, c := range b.chunks {
-			b.frames += len(c)
-		}
-	}
-	if voiced {
-		b.lastVoiceMS = b.clockMS
-		b.hasVoice = true
-		b.voicedMS += ms
-		b.confirmations = 0
-	}
-	if voiced || (b.hasVoice && b.clockMS-b.lastVoiceMS <= 1000) {
-		b.chunks = append(b.chunks, samples)
-		b.frames += len(samples)
-	}
-	if float64(b.frames)/16.0 > b.maxMS {
-		b.closed = true
-		b.limitErr = errors.New("20초 안에 안정된 의미 구간을 확정하지 못했습니다")
-		return nil, b.limitErr
-	}
-	return b.pump(), nil
-}
-
-func (b *streamBuffer) pump() *windowPayload {
-	if b.closed || b.inFlight != nil || float64(b.frames)/16000.0 < 0.9 || b.voicedMS < 120 || b.clockMS-b.lastSentMS < b.intervalMS {
-		return nil
-	}
-	quiet := 0.0
-	if b.hasVoice {
-		quiet = b.clockMS - b.lastVoiceMS
-	}
-	if quiet >= 900 && b.confirmations >= 2 {
-		return nil
-	}
-	if quiet >= 900 {
-		b.confirmations++
-	}
-	flat := make([]float32, 0, b.frames)
-	for _, c := range b.chunks {
-		flat = append(flat, c...)
-	}
-	wav := pcm.Encode(flat)
-	b.sequence++
-	qms := int(math.Round(quiet))
-	if qms > 5000 {
-		qms = 5000
-	}
-	if qms < 0 {
-		qms = 0
-	}
-	payload := &windowPayload{
-		Track:    b.track,
-		WindowID: b.id(),
-		Sequence: b.sequence,
-		Samples:  len(flat),
-		QuietMS:  qms,
-		WAV:      wav,
-		Quiet:    quiet >= 900,
-	}
-	b.inFlight = payload
-	b.lastSentMS = b.clockMS
-	return payload
-}
-
-func (b *streamBuffer) ack(windowID string, sequence int, reason string) *windowPayload {
-	if b.inFlight != nil && b.inFlight.WindowID == windowID && b.inFlight.Sequence == sequence {
-		if reason == "busy" && b.inFlight.Quiet && b.confirmations > 0 {
-			b.confirmations--
-		}
-		b.inFlight = nil
-		return b.pump()
-	}
-	return nil
-}
-
-func (b *streamBuffer) consume(windowID string, throughSamples int) *windowPayload {
-	if windowID != b.id() || throughSamples < 1 || throughSamples > b.frames {
-		return nil
-	}
-	remove := throughSamples
-	left := make([][]float32, 0, len(b.chunks))
-	for _, c := range b.chunks {
-		if remove >= len(c) {
-			remove -= len(c)
-		} else if remove > 0 {
-			left = append(left, c[remove:])
-			remove = 0
-		} else {
-			left = append(left, c)
-		}
-	}
-	b.counter++
-	b.sequence = 0
-	b.chunks = left
-	b.frames = 0
-	b.voicedMS = 0
-	for _, c := range left {
-		b.frames += len(c)
-		if frameRMS(c) >= 0.012 {
-			b.voicedMS += float64(len(c)) / 16.0
-		}
-	}
-	b.inFlight = nil
-	b.lastSentMS = math.Inf(-1)
-	b.confirmations = 0
-	if b.voicedMS == 0 {
-		b.frames = 0
-		b.chunks = nil
-		b.hasVoice = false
-	}
-	return b.pump()
 }
 
 type replaySummary struct {
@@ -244,7 +57,7 @@ func replayAudioCommand(ctx context.Context, root, addr string, args []string, o
 	fs.BoolVar(&cfg.Phone, "phone", false, "300~3,400 Hz 대역통과와 8 kHz G.711 PCMU 전화 음질 열화 적용")
 	fs.Float64Var(&cfg.SNRDB, "snr", 12, "전화 음질 열화 시 식당 배경 소음 SNR(dB). 0이면 소음 제외")
 	fs.Int64Var(&cfg.Seed, "seed", 1, "배경 소음 난수 시드")
-	fs.IntVar(&cfg.StepMS, "step-ms", 900, "연속 누적 윈도우 전송 간격(ms)")
+	fs.IntVar(&cfg.StepMS, "step-ms", 350, "연속 누적 윈도우 전송 간격(ms)")
 	fs.IntVar(&cfg.FrameMS, "frame-ms", 100, "오디오 프레임 공급 단위(ms)")
 	fs.BoolVar(&cfg.Realtime, "realtime", false, "실제 발화 속도로 대기하며 전송")
 	fs.StringVar(&cfg.SaveDegraded, "save-degraded", "", "열화한 16 kHz WAV를 저장할 경로")
@@ -308,7 +121,7 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 		mu                sync.Mutex
 		events            []map[string]any
 		summary           = replaySummary{Commits: []string{}, FinalTranslations: []string{}}
-		buf               = newStreamBuffer(track, cfg.StepMS)
+		buf               = phonebridge.NewStreamBuffer(track, phonebridge.BufferOptions{IntervalMS: cfg.StepMS})
 		lastSendAt        time.Time
 		lastWindowID      string
 		lastEventAt       = time.Now()
@@ -317,13 +130,13 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 		eventCh           = make(chan struct{}, 64)
 		readErrCh         = make(chan error, 1)
 		modelName         string
-		pendingQueue      []*windowPayload
+		pendingQueue      []*phonebridge.AudioWindow
 		sendMu            sync.Mutex
 	)
-	sendWindow := func(p *windowPayload) error {
+	sendWindow := func(p *phonebridge.AudioWindow) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		if !cfg.Realtime && p.WindowID == lastWindowID && cfg.MinPace > 0 {
+		if !cfg.Realtime && p.Meta.WindowID == lastWindowID && cfg.MinPace > 0 {
 			if wait := cfg.MinPace - time.Since(lastSendAt); wait > 0 {
 				t := time.NewTimer(wait)
 				select {
@@ -336,11 +149,11 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 		}
 		msg := map[string]any{
 			"type":      "audio",
-			"track":     p.Track,
-			"window_id": p.WindowID,
-			"sequence":  p.Sequence,
-			"samples":   p.Samples,
-			"quiet_ms":  p.QuietMS,
+			"track":     p.Meta.Track,
+			"window_id": p.Meta.WindowID,
+			"sequence":  p.Meta.Sequence,
+			"samples":   p.Meta.Samples,
+			"quiet_ms":  p.Meta.QuietMS,
 			"wav":       base64.StdEncoding.EncodeToString(p.WAV),
 		}
 		data, err := json.Marshal(msg)
@@ -351,7 +164,7 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 			return err
 		}
 		lastSendAt = time.Now()
-		lastWindowID = p.WindowID
+		lastWindowID = p.Meta.WindowID
 		mu.Lock()
 		summary.WindowsSent++
 		mu.Unlock()
@@ -381,7 +194,7 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 				readErrCh <- err
 				return
 			}
-			var follow *windowPayload
+			var follow *phonebridge.AudioWindow
 			mu.Lock()
 			events = append(events, ev)
 			lastEventAt = time.Now()
@@ -389,13 +202,13 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 			switch kind {
 			case "audio.processed":
 				wid, _ := ev["window_id"].(string)
-				seq := int(numberField(ev["sequence"]))
+				seq := int64(numberField(ev["sequence"]))
 				reason, _ := ev["reason"].(string)
-				follow = buf.ack(wid, seq, reason)
+				follow = buf.Ack(wid, seq, reason)
 			case "audio.consume":
 				wid, _ := ev["window_id"].(string)
 				through := int(numberField(ev["through_samples"]))
-				follow = buf.consume(wid, through)
+				follow = buf.Consume(wid, through)
 			case "transcript":
 				summary.TranscriptRevisions++
 			case "caption.update":
@@ -467,9 +280,16 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 
 	waitIdle := func() error {
 		for {
+			if err := flushPending(); err != nil {
+				return err
+			}
 			mu.Lock()
-			busy := buf.inFlight != nil
+			busy := buf.InFlight()
+			hasPending := len(pendingQueue) > 0
 			mu.Unlock()
+			if hasPending {
+				continue
+			}
 			if !busy {
 				return nil
 			}
@@ -519,7 +339,7 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 			return err
 		}
 		mu.Lock()
-		payload, limitErr := buf.add(padded[offset:end])
+		payload, limitErr := buf.Add(padded[offset:end])
 		mu.Unlock()
 		if limitErr != nil {
 			return limitErr
@@ -555,7 +375,7 @@ func runReplayAudio(parent context.Context, root string, cfg replayConfig, out i
 		}
 		mu.Lock()
 		quietFor := time.Since(lastEventAt)
-		doneWaiting := (buf.inFlight == nil && allFinalizedLocked() && len(pendingQueue) == 0 && quietFor >= settle) || time.Now().After(settleDeadline)
+		doneWaiting := (!buf.InFlight() && allFinalizedLocked() && len(pendingQueue) == 0 && quietFor >= settle) || time.Now().After(settleDeadline)
 		mu.Unlock()
 		if doneWaiting {
 			break

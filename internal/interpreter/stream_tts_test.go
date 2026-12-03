@@ -8,22 +8,6 @@ import (
 	"time"
 )
 
-type streamingFakeBackend struct {
-	fakeBackend
-	translateStream func(context.Context, TranslationInput, string, func(string)) (Result, error)
-}
-
-func (s *streamingFakeBackend) TranslateStream(ctx context.Context, in TranslationInput, model string, onDelta func(string)) (Result, error) {
-	if s.translateStream != nil {
-		return s.translateStream(ctx, in, model, onDelta)
-	}
-	r, err := s.Translate(ctx, in, model)
-	if err == nil && onDelta != nil {
-		onDelta(r.Text)
-	}
-	return r, err
-}
-
 func TestClauseSplitterNaturalJapaneseBoundaries(t *testing.T) {
 	// 1) 짧은 정정·쉼표 문장은 억지로 쪼개지 않고 1회로 묶어 자연스럽게 읽는다.
 	for _, single := range []string{
@@ -75,17 +59,21 @@ func TestClauseSplitterNaturalJapaneseBoundaries(t *testing.T) {
 
 func TestStreamingTTSEmitsFirstClauseBeforeTranslationFinishes(t *testing.T) {
 	releaseSecond := make(chan struct{})
-	b := &streamingFakeBackend{
-		translateStream: func(ctx context.Context, _ TranslationInput, _ string, onDelta func(string)) (Result, error) {
-			onDelta("11月14日の19時に2名で予約したいのですが。")
-			onDelta("席")
+	b := &fakeBackend{
+		translate: func(ctx context.Context, in TranslationInput, _ string) (Result, error) {
+			if in.OnDelta != nil {
+				in.OnDelta("11月14日の19時に2名で予約したいのですが。")
+				in.OnDelta("席")
+			}
 			// 둘째 문장 생성이 아직 끝나지 않은 상태를 시뮬레이션한다.
 			select {
 			case <-releaseSecond:
 			case <-ctx.Done():
 				return Result{}, ctx.Err()
 			}
-			onDelta("はカウンターでお願いします。")
+			if in.OnDelta != nil {
+				in.OnDelta("はカウンターでお願いします。")
+			}
 			return Result{Text: "11月14日の19時に2名で予約したいのですが。席はカウンターでお願いします。"}, nil
 		},
 	}
@@ -129,10 +117,12 @@ func TestStreamingTTSEmitsFirstClauseBeforeTranslationFinishes(t *testing.T) {
 func TestBargeInCancelsMidStreamAndTagsPlaybackClearReason(t *testing.T) {
 	streamEntered := make(chan struct{})
 	var cancelled atomic.Bool
-	b := &streamingFakeBackend{
-		translateStream: func(ctx context.Context, _ TranslationInput, _ string, onDelta func(string)) (Result, error) {
-			onDelta("2名で予約したいのですが。")
-			onDelta("席")
+	b := &fakeBackend{
+		translate: func(ctx context.Context, in TranslationInput, _ string) (Result, error) {
+			if in.OnDelta != nil {
+				in.OnDelta("2名で予約したいのですが。")
+				in.OnDelta("席")
+			}
 			close(streamEntered)
 			<-ctx.Done()
 			cancelled.Store(true)
@@ -153,7 +143,7 @@ func TestBargeInCancelsMidStreamAndTagsPlaybackClearReason(t *testing.T) {
 	<-streamEntered
 	h.next("tts.request", nil) // 첫 절 도착
 
-	if err := h.s.StopOutputWithReason("barge-1", "barge_in"); err != nil {
+	if err := h.s.StopOutput("barge-1", "barge_in"); err != nil {
 		t.Fatal(err)
 	}
 	clr := h.next("playback.clear", nil)

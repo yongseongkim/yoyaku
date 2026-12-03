@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Verify benchmark and fixture links
+        run: go run ./cmd/yoyaku verify
+
+      - name: Frontend JS syntax and unit tests
+        run: |
+          for f in public/*.js public/*.mjs; do node --check "$f"; done
+          node --test public/audio_test.mjs

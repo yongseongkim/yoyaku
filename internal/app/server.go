@@ -25,21 +25,44 @@ import (
 	"yoyaku/internal/worker"
 )
 
+var (
+	// ErrSessionBusy는 다른 실시간 통역(/live·/phone), 모델 전환 또는 진행 중인 요청이 점유 중일 때 반환한다.
+	ErrSessionBusy = errors.New("Another media session is active")
+	// ErrServerClosed는 서버 종료 이후 세션 획득을 시도했을 때 반환한다.
+	ErrServerClosed = errors.New("Server is closed")
+	// ErrLiveUnavailable은 범용 LLM이나 한국어·일본어 음성 인식기가 준비되지 않았을 때 반환한다.
+	ErrLiveUnavailable = errors.New("Start a general LLM and Korean/Japanese speech worker")
+)
+
+type serverState int
+
+const (
+	stateIdle serverState = iota
+	stateUpgrading
+	stateLive
+	statePhone
+	stateSwitching
+	stateClosed
+)
+
 type Server struct {
-	ctx                          context.Context
-	cancel                       context.CancelFunc
-	root                         string
-	client                       *worker.Client
-	scenarios                    []scenario
-	mu                           sync.Mutex
-	active                       int
-	upgrading, switching, closed bool
-	phoneActive                  bool
-	upgradeSequence              uint64
-	live                         *interpreter.Session
-	conn                         *websocket.Conn
-	phoneHandler                 http.Handler
-	Synthesize                   func(context.Context, string) ([]byte, error)
+	ctx             context.Context
+	cancel          context.CancelFunc
+	root            string
+	client          *worker.Client
+	scenarios       []scenario
+	mu              sync.Mutex
+	state           serverState
+	active          int
+	upgradeSequence uint64
+	live            *interpreter.Session
+	conn            *websocket.Conn
+	phoneHandler    http.Handler
+	Synthesize      func(context.Context, string) ([]byte, error)
+}
+
+func (s *Server) mediaBusyLocked() bool {
+	return s.state == stateUpgrading || s.state == stateLive || s.state == statePhone
 }
 type step struct {
 	ID        string  `json:"id"`
@@ -70,7 +93,7 @@ type Health struct {
 
 func New(ctx context.Context, root string, client *worker.Client) (*Server, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Server{ctx: ctx, cancel: cancel, root: root, client: client, Synthesize: synthesize}
+	s := &Server{ctx: ctx, cancel: cancel, root: root, client: client, Synthesize: SynthesizeWAV}
 	fixtures, err := reservation.Load(root)
 	if err != nil {
 		cancel()
@@ -122,7 +145,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, max int64, value any) erro
 	}
 	return json.Unmarshal(data, value)
 }
-// MountPhone은 단일 노드 전화 브리지 핸들러(/phone, /phone.js, /phone.css, /api/phone/*)를 연결한다.
+// MountPhone은 단일 노드 전화 브리지 핸들러(/phone, /phone.js, /phone-history.js, /phone.css, /api/phone/*)를 연결한다.
 func (s *Server) MountPhone(handler http.Handler) {
 	s.mu.Lock()
 	s.phoneHandler = handler
@@ -132,11 +155,15 @@ func (s *Server) MountPhone(handler http.Handler) {
 // AcquireLiveSession은 /live·문장 연습·모델 전환과 동시에 열리지 않도록 단일 실시간 통역 잠금을 얻고 활성 모델 ID를 돌려준다.
 func (s *Server) AcquireLiveSession(ctx context.Context) (func(), string, error) {
 	s.mu.Lock()
-	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {
+	if s.state == stateClosed {
 		s.mu.Unlock()
-		return nil, "", errors.New("Another media session is active")
+		return nil, "", ErrServerClosed
 	}
-	s.upgrading = true
+	if s.state != stateIdle || s.active > 0 {
+		s.mu.Unlock()
+		return nil, "", ErrSessionBusy
+	}
+	s.state = stateUpgrading
 	s.upgradeSequence++
 	claim := s.upgradeSequence
 	s.mu.Unlock()
@@ -144,24 +171,27 @@ func (s *Server) AcquireLiveSession(ctx context.Context) (func(), string, error)
 	h := s.Health(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.upgradeSequence == claim {
-		s.upgrading = false
+	if s.state == stateClosed {
+		return nil, "", ErrServerClosed
 	}
-	if s.closed {
-		return nil, "", errors.New("Server is closed")
+	if s.upgradeSequence != claim || s.state != stateUpgrading || s.active > 0 {
+		if s.upgradeSequence == claim && s.state == stateUpgrading {
+			s.state = stateIdle
+		}
+		return nil, "", ErrSessionBusy
 	}
 	if !h.Live || h.Model == nil {
-		return nil, "", errors.New("Start a general LLM and Korean/Japanese speech worker")
+		s.state = stateIdle
+		return nil, "", ErrLiveUnavailable
 	}
-	if s.live != nil || s.phoneActive || s.switching || s.active > 0 {
-		return nil, "", errors.New("Another media session is active")
-	}
-	s.phoneActive = true
+	s.state = statePhone
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
 			s.mu.Lock()
-			s.phoneActive = false
+			if s.state == statePhone {
+				s.state = stateIdle
+			}
 			s.mu.Unlock()
 		})
 	}
@@ -172,7 +202,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	phoneHandler := s.phoneHandler
 	s.mu.Unlock()
-	if phoneHandler != nil && (r.URL.Path == "/phone" || r.URL.Path == "/phone.js" || r.URL.Path == "/phone.css" || strings.HasPrefix(r.URL.Path, "/api/phone/")) {
+	if phoneHandler != nil && (r.URL.Path == "/phone" || r.URL.Path == "/phone.js" || r.URL.Path == "/phone-history.js" || r.URL.Path == "/phone.css" || strings.HasPrefix(r.URL.Path, "/api/phone/")) {
 		phoneHandler.ServeHTTP(w, r)
 		return
 	}
@@ -222,12 +252,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.switching {
+	if s.state == stateClosed || s.state == stateSwitching {
 		s.mu.Unlock()
 		failure(w, 503, "서비스가 종료되거나 모델을 불러오고 있습니다.")
 		return
 	}
-	if (s.live != nil || s.phoneActive || s.upgrading) && r.URL.Path != "/api/speak" {
+	if s.mediaBusyLocked() && r.URL.Path != "/api/speak" {
 		s.mu.Unlock()
 		failure(w, 409, "연속 통역을 종료한 뒤 문장 연습을 사용해 주세요.")
 		return
@@ -287,7 +317,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/speak" {
 		if body.Source == "rehearsal" {
 			s.mu.Lock()
-			liveActive := s.live != nil || s.phoneActive || s.upgrading
+			liveActive := s.mediaBusyLocked()
 			s.mu.Unlock()
 			if liveActive {
 				failure(w, 409, "연속 통역을 종료한 뒤 문장 연습을 사용해 주세요.")
@@ -359,7 +389,7 @@ func (s *Server) Health(parent context.Context) Health {
 	}
 	h.Live = h.Translation && !m.model.TranslationOnly && h.Speech && sp.data["incremental_windows"] == true && ja
 	s.mu.Lock()
-	h.LiveActive = s.live != nil || s.phoneActive || s.upgrading
+	h.LiveActive = s.mediaBusyLocked()
 	s.mu.Unlock()
 	return h
 }
@@ -380,14 +410,20 @@ func (s *Server) switchModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {
+	if s.state != stateIdle || s.active > 0 {
 		s.mu.Unlock()
 		failure(w, 409, "진행 중인 작업이나 연속 통역을 종료한 후 모델을 바꿔 주세요.")
 		return
 	}
-	s.switching = true
+	s.state = stateSwitching
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); s.switching = false; s.mu.Unlock() }()
+	defer func() {
+		s.mu.Lock()
+		if s.state == stateSwitching {
+			s.state = stateIdle
+		}
+		s.mu.Unlock()
+	}()
 	ctx, cancel := context.WithTimeout(r.Context(), 135*time.Second)
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
@@ -418,25 +454,25 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.live != nil || s.phoneActive || s.upgrading || s.switching || s.active > 0 {
+	if s.state != stateIdle || s.active > 0 {
 		s.mu.Unlock()
-		failure(w, 409, "Another media session is active")
+		failure(w, 409, ErrSessionBusy.Error())
 		return
 	}
-	s.upgrading = true
+	s.state = stateUpgrading
 	s.upgradeSequence++
 	claim := s.upgradeSequence
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		if s.upgradeSequence == claim {
-			s.upgrading = false
+		if s.upgradeSequence == claim && s.state == stateUpgrading {
+			s.state = stateIdle
 		}
 		s.mu.Unlock()
 	}()
 	h := s.Health(r.Context())
 	if !h.Live || h.Model == nil {
-		failure(w, 503, "Start a general LLM and Korean/Japanese speech worker")
+		failure(w, 503, ErrLiveUnavailable.Error())
 		return
 	}
 	// 통역은 최초 HTTP 요청보다 오래 이어질 수 있어 WebSocket으로 전환하기 전에 읽기·쓰기 기한을 해제한다.
@@ -454,14 +490,14 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 	session := interpreter.New(ctx, s.client, *h.Model, interpreter.LowLatencyOptions())
 	s.mu.Lock()
-	if s.closed {
+	if s.state == stateClosed {
 		s.mu.Unlock()
 		session.Close()
 		return
 	}
+	s.state = stateLive
 	s.live = session
 	s.conn = conn
-	s.upgrading = false
 	s.mu.Unlock()
 	defer func() {
 		session.Close()
@@ -469,6 +505,9 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		if s.live == session {
 			s.live = nil
 			s.conn = nil
+			if s.state == stateLive {
+				s.state = stateIdle
+			}
 		}
 		s.mu.Unlock()
 	}()
@@ -513,7 +552,7 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		} else {
 			switch message.Type {
 			case "user.stop_output":
-				err = session.StopOutputWithReason(message.CommandID, message.Reason)
+				err = session.StopOutput(message.CommandID, message.Reason)
 			case "playback.cleared":
 				session.Cleared(message.CommandID)
 				err = nil
@@ -546,11 +585,11 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) Close() {
 	s.mu.Lock()
-	if s.closed {
+	if s.state == stateClosed {
 		s.mu.Unlock()
 		return
 	}
-	s.closed = true
+	s.state = stateClosed
 	s.cancel()
 	live, conn := s.live, s.conn
 	s.mu.Unlock()
@@ -563,10 +602,6 @@ func (s *Server) Close() {
 }
 // SynthesizeWAV는 macOS Kyoko 음성으로 일본어 문장을 PCM16 WAV 바이트로 합성한다.
 func SynthesizeWAV(ctx context.Context, text string) ([]byte, error) {
-	return synthesize(ctx, text)
-}
-
-func synthesize(ctx context.Context, text string) ([]byte, error) {
 	if runtime.GOOS != "darwin" {
 		return nil, errors.New("Japanese synthesis requires macOS Kyoko")
 	}

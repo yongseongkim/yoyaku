@@ -111,7 +111,7 @@ Whisper는 녹음이 쌓일 때마다 같은 구간을 다시 받아쓴다.
 송출한 오디오 재생이 끝나는 시점(초당 8,000바이트)에 `mark` 확인을 돌려주고, `clear`를 받으면 대기 중인 `mark` 타이머를 즉시 취소한다.
 재생을 취소한 답변은 `clear` 이후 늦은 `mark` 확인이 와도 전달 완료로 기록하지 않는다.
 전화 상대가 없는 로컬 테스트를 위해 통역기 바깥에 `MockShopPeer`를 둔다.
-`MockShopPeer`는 지정한 매장 상황을 바탕으로 로컬 LLM(`ShopResponder`)이 만든 일본어 대사를 8 kHz PCMU로 회선에 흘린다.
+`MockShopPeer`는 지정한 매장 상황을 바탕으로 로컬 LLM(`ShopReplyFunc`)이 만든 일본어 대사를 8 kHz PCMU로 회선에 흘린다.
 회선에 들어온 음성은 다시 음성 인식과 번역 모듈을 거쳐 `/phone` 화면(HTTP + SSE)에 한국어 자막으로 표시된다.
 세션별 모듈 간 통신 기록(`module-comm.jsonl`)과 발화별·전체 트랙 WAV 녹음은 `.artifacts/phone-sessions/<call_id>/`에 저장하며 `/api/phone/history`로 조회한다.
 통역기 바깥의 `ReservationTracker`는 확정된 대화 이력을 모아 두었다가 LLM 대기열이 완전히 유휴일 때만 사용자 참고용 예약 정보 메모(미확정·요청 중·대기·가게 확정 언급·취소 구분)를 비동기로 갱신하며 예약을 대신 승인하지 않는다.

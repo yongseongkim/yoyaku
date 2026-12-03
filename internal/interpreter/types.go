@@ -51,11 +51,12 @@ type Warning struct {
 }
 
 type TranslationInput struct {
-	Text        string `json:"text"`
-	Source      string `json:"source_language"`
-	Target      string `json:"target_language"`
-	Recent      []Turn `json:"recent_turns,omitempty"`
-	Provisional bool   `json:"-"`
+	Text        string       `json:"text"`
+	Source      string       `json:"source_language"`
+	Target      string       `json:"target_language"`
+	Recent      []Turn       `json:"recent_turns,omitempty"`
+	Provisional bool         `json:"-"`
+	OnDelta     func(string) `json:"-"`
 }
 type Result struct {
 	Text          string
@@ -68,11 +69,6 @@ type Backend interface {
 	Translate(context.Context, TranslationInput, string) (Result, error)
 }
 
-// StreamingBackend는 번역 토큰을 실시간으로 흘려보낼 수 있는 백엔드가 선택적으로 구현한다.
-type StreamingBackend interface {
-	TranslateStream(ctx context.Context, input TranslationInput, expected string, onDelta func(delta string)) (Result, error)
-}
-
 type Options struct {
 	Now             func() time.Time
 	StableFor       time.Duration
@@ -83,7 +79,7 @@ type Options struct {
 	Deadline        time.Duration
 	// FastJudge가 참이면 추임새·미완성 꼬리(W)나 고정 짧은 인사·응대(R)는 LLM 호출 없이 규칙으로 즉시 판단한다.
 	FastJudge bool
-	// StreamTTS가 참이고 백엔드가 StreamingBackend를 구현하면 사용자 일본어 번역을 절 단위로 먼저 TTS에 넘긴다.
+	// StreamTTS가 참이면 사용자 일본어 번역에 OnDelta를 연결해 절 단위로 먼저 TTS에 넘긴다.
 	StreamTTS bool
 }
 

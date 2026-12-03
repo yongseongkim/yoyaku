@@ -69,6 +69,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
   check-audio WAV ko|ja          WAV 파일을 한국어 또는 일본어로 인식한 결과를 봅니다.
   check-live                     합성 음성으로 양방향 통역 연결을 점검합니다.
   replay-audio [옵션] WAV ko|ja  WAV를 연속 통역처럼 누적 전송하며 전화 음질 열화(--phone)와 스트리밍 지표를 기록합니다.
+  measure-latency [--trials 5]   실행 중인 로컬 모델로 저지연·스트리밍 TTS·예약 요약 지표를 반복 실측합니다.
   benchmark [disfluency]         기본 문구로 모델을 평가합니다. disfluency는 머뭇거림과 예약 의도를 시험합니다.`)
 		return nil
 	case "setup":
@@ -163,6 +164,8 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		return checkLive(ctx, *root, *addr, out)
 	case "replay-audio":
 		return replayAudioCommand(ctx, *root, *addr, args[1:], out)
+	case "measure-latency":
+		return measureLatencyCommand(ctx, *root, args[1:], out)
 	case "benchmark":
 		return benchmark(ctx, *root, args[1:], out)
 	case "scenarios":
@@ -267,40 +270,43 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 		}
 		defer handler.Close()
 		bridge := phonebridge.NewServer(ctx, phonebridge.ServerConfig{
-			Root:        root,
-			AcquireLive: handler.AcquireLiveSession,
+			Root: root,
+			AcquireLive: func(rctx context.Context) (func(), string, error) {
+				release, modelName, err := handler.AcquireLiveSession(rctx)
+				if errors.Is(err, app.ErrSessionBusy) {
+					return nil, "", fmt.Errorf("%w: %v", phonebridge.ErrSessionBusy, err)
+				}
+				return release, modelName, err
+			},
 			NewTranslator: func(sctx context.Context, modelName string) (phonebridge.Translator, error) {
 				return interpreter.New(sctx, client, modelName, interpreter.LowLatencyOptions()), nil
 			},
 			Transcriber: client,
 			Synthesizer: phonebridge.SynthesizerFunc(app.SynthesizeWAV),
-			ShopResponder: phonebridge.ShopResponderFunc(func(rctx context.Context, sysPrompt string, history []phonebridge.ShopTurn) (string, error) {
+			ShopReply: func(rctx context.Context, sysPrompt string, history []phonebridge.ShopTurn) (string, error) {
 				turns := make([]worker.ShopTurn, 0, len(history))
 				for _, t := range history {
 					turns = append(turns, worker.ShopTurn{Role: t.Role, Content: t.Content})
 				}
 				return client.ShopReply(rctx, sysPrompt, turns)
-			}),
-			Summarizer: phonebridge.ReservationSummarizerFunc(func(rctx context.Context, turns []interpreter.Turn, modelName string) (phonebridge.ReservationSummary, error) {
-				res, err := client.ExtractReservationSummary(rctx, turns, modelName)
+			},
+			Summarize: func(rctx context.Context, turns []interpreter.Turn, modelName string) (phonebridge.ReservationSummary, error) {
+				payload, err := phonebridge.BuildSummaryPayload(turns)
 				if err != nil {
 					return phonebridge.ReservationSummary{}, err
 				}
-				return phonebridge.ReservationSummary{
-					Status:             res.Status,
-					Date:               res.Date,
-					Time:               res.Time,
-					PartySize:          res.PartySize,
-					Seating:            res.Seating,
-					Name:               res.Name,
-					Phone:              res.Phone,
-					Allergies:          res.Allergies,
-					CancellationPolicy: res.CancellationPolicy,
-					Notes:              res.Notes,
-					PromptVersion:      res.PromptVersion,
-					LatencyMS:          res.LatencyMS,
-				}, nil
-			}),
+				res, err := client.CompleteIdle(rctx, worker.Prompts.Summary, payload, modelName, 256)
+				if err != nil {
+					return phonebridge.ReservationSummary{}, err
+				}
+				summary, err := phonebridge.ParseReservationSummary(res.Text)
+				if err != nil {
+					return phonebridge.ReservationSummary{}, err
+				}
+				summary.PromptVersion = worker.Prompts.SummaryVersion
+				summary.LatencyMS = res.LatencyMS
+				return summary, nil
+			},
 		})
 		defer bridge.Close()
 		handler.MountPhone(bridge)

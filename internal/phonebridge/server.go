@@ -20,6 +20,9 @@ import (
 	"yoyaku/internal/pcm"
 )
 
+// ErrSessionBusy는 다른 실시간 통역(/live·/phone)이나 모델 전환이 이미 점유 중이어서 통화를 시작할 수 없을 때 반환한다.
+var ErrSessionBusy = errors.New("이미 진행 중인 실시간 통역 세션이 있습니다.")
+
 type ServerConfig struct {
 	Root string
 	// AcquireLive는 웹 앱의 단일 실시간 통역 잠금을 얻고 활성 모델 ID를 반환한다.
@@ -28,9 +31,9 @@ type ServerConfig struct {
 	NewTranslator func(ctx context.Context, model string) (Translator, error)
 	Transcriber   Transcriber
 	Synthesizer   Synthesizer
-	ShopResponder ShopResponder
-	// Summarizer가 설정되면 확정된 대화에서 유휴 시점에만 사용자 참고용 예약 요약 카드를 비동기로 갱신한다.
-	Summarizer      ReservationSummarizer
+	ShopReply     ShopReplyFunc
+	// Summarize가 설정되면 확정된 대화에서 유휴 시점에만 사용자 참고용 예약 요약 카드를 비동기로 갱신한다.
+	Summarize       SummarizeFunc
 	SummaryDebounce time.Duration
 	PhoneOptions    LocalPhoneOptions
 	// LogDir은 세션별 모듈 통신 파일 로그(JSONL)와 WAV 녹음을 저장할 디렉터리다.
@@ -91,6 +94,9 @@ func NewServer(parent context.Context, cfg ServerConfig) *Server {
 	if logDir == "" && cfg.Root != "" {
 		logDir = filepath.Join(cfg.Root, ".artifacts", "phone-sessions")
 	}
+	if logDir != "" {
+		_ = RecoverStaleSessions(logDir)
+	}
 	return &Server{
 		ctx:    ctx,
 		cancel: cancel,
@@ -134,6 +140,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			http.ServeFile(w, r, filepath.Join(s.cfg.Root, "public", "phone.js"))
 			return
+		case "/phone-history.js":
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFile(w, r, filepath.Join(s.cfg.Root, "public", "phone-history.js"))
+			return
 		case "/phone.css":
 			w.Header().Set("Cache-Control", "no-store")
 			http.ServeFile(w, r, filepath.Join(s.cfg.Root, "public", "phone.css"))
@@ -148,7 +158,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{
 				"mode":             "single-node-bridge",
 				"real_phone_ready": false,
-				"mock_shop_ready":  s.cfg.ShopResponder != nil,
+				"mock_shop_ready":  s.cfg.ShopReply != nil,
 				"shop_scenarios":   ShopScenarios,
 				"shop_samples":     quickShopSamples,
 				"audio_encoding":   "audio/x-mulaw",
@@ -283,9 +293,9 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	if body.AutoBargeIn != nil {
 		autoBargeIn = *body.AutoBargeIn
 	}
-	mockShopEnabled := s.cfg.ShopResponder != nil
+	mockShopEnabled := s.cfg.ShopReply != nil
 	if body.MockShopEnabled != nil {
-		mockShopEnabled = *body.MockShopEnabled && s.cfg.ShopResponder != nil
+		mockShopEnabled = *body.MockShopEnabled && s.cfg.ShopReply != nil
 	}
 	preset := findShopScenario(body.ShopScenario)
 	situation := strings.TrimSpace(body.ShopSituation)
@@ -313,7 +323,7 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		release, modelName, err = s.cfg.AcquireLive(r.Context())
 		if err != nil {
 			status := 503
-			if strings.Contains(err.Error(), "active") || strings.Contains(err.Error(), "연속 통역") {
+			if errors.Is(err, ErrSessionBusy) {
 				status = 409
 			}
 			writeError(w, status, err.Error())
@@ -384,14 +394,14 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 	line := NewLocalPhone(callCtx, bridge.ReceivePhonePCMU, bridge.HandlePhoneMark, s.cfg.PhoneOptions)
 	bridge.AttachPhone(line)
 	if mockShopEnabled {
-		shop = NewMockShopPeer(callCtx, preset.ID, situation, s.cfg.ShopResponder, s.cfg.Synthesizer, line, func(ev interpreter.Event) {
+		shop = NewMockShopPeer(callCtx, preset.ID, situation, s.cfg.ShopReply, s.cfg.Synthesizer, line, func(ev interpreter.Event) {
 			s.broadcast(call, ev)
 		})
 		shop.SetRecorder(rec)
 	}
 	var tracker *ReservationTracker
-	if s.cfg.Summarizer != nil {
-		tracker = NewReservationTracker(callCtx, modelName, s.cfg.Summarizer, s.cfg.SummaryDebounce, rec, func(ev interpreter.Event) {
+	if s.cfg.Summarize != nil {
+		tracker = NewReservationTracker(callCtx, modelName, s.cfg.Summarize, s.cfg.SummaryDebounce, rec, func(ev interpreter.Event) {
 			s.broadcast(call, ev)
 		})
 	}
@@ -537,7 +547,7 @@ func (s *Server) handleStopOutput(w http.ResponseWriter, r *http.Request, c *bri
 		Summary: summary,
 		Payload: map[string]any{"command_id": body.CommandID, "reason": reason},
 	})
-	if err := c.bridge.StopOutputWithReason(body.CommandID, reason, reason == "barge_in"); err != nil {
+	if err := c.bridge.StopOutput(body.CommandID, reason); err != nil {
 		writeError(w, 409, err.Error())
 		return
 	}

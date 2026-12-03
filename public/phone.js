@@ -1,4 +1,5 @@
 import { captureContinuous } from './continuous-audio.js';
+import { createHistoryController } from './phone-history.js';
 
 const $ = id => document.getElementById(id);
 
@@ -33,40 +34,43 @@ const SUMMARY_FIELDS = [
   ['notes', '메모', false],
 ];
 
-let call = null;
-let lastCallId = null;
-let events = null;
-let micCapture = null;
-let statsTimer = null;
-let services = {};
-let config = { real_phone_ready: false };
-let modelState = {};
-let models = [];
-let managedModels = false;
-let modelSwitching = false;
-let stopSeq = 0;
-let busy = false;
-let userTranslating = false;
-let activeOutboundSeqs = new Set();
-let bargeInInFlight = false;
+const callState = {
+  active: null,
+  lastId: null,
+  events: null,
+  micCapture: null,
+  statsTimer: null,
+  stopSeq: 0,
+  busy: false,
+  userTranslating: false,
+  activeOutboundSeqs: new Set(),
+  bargeInInFlight: false,
+  turnMap: new Map(),
+};
 
-let turnMap = new Map();
-let debugLogs = [];
-let debugSeenSeq = new Set();
-let moduleCounts = Object.fromEntries(MODULES.map(m => [m.id, { in: 0, out: 0 }]));
-let moduleTimers = {};
+const envState = {
+  services: {},
+  config: { real_phone_ready: false },
+  modelState: {},
+  models: [],
+  managedModels: false,
+  modelSwitching: false,
+};
 
-let historySessions = [];
-let selectedHistoryId = null;
-let audioCtx = null;
+const debugState = {
+  logs: [],
+  seenSeq: new Set(),
+  moduleCounts: Object.fromEntries(MODULES.map(m => [m.id, { in: 0, out: 0 }])),
+  moduleTimers: {},
+};
 
 function activeCallId() {
-  return call?.id || lastCallId;
+  return callState.active?.id || callState.lastId;
 }
 
 function isTestMode() {
   // 실제 전화 회선(Twilio/SIP) 연동 전에는 항상 테스트 모드 ON으로 고정한다.
-  if (!config.real_phone_ready) return true;
+  if (!envState.config.real_phone_ready) return true;
   return $('toggle-test-mode').checked;
 }
 
@@ -85,25 +89,6 @@ function setStatus(text, tone = '') {
   el.className = `status-pill${tone ? ' ' + tone : ''}`;
 }
 
-function formatDuration(ms) {
-  if (!ms || ms < 0) return '0.00초';
-  return `${(ms / 1000).toFixed(2)}초`;
-}
-
-function formatBytes(n) {
-  if (!n) return '0 B';
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function formatTime(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('ko-KR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-}
-
 function audioURL(callId, filename, download = false) {
   return `/api/phone/history/${encodeURIComponent(callId)}/audio/${encodeURIComponent(filename)}${download ? '?download=1' : ''}`;
 }
@@ -118,19 +103,19 @@ function switchTab(name) {
     $(`tab-btn-${tab}`).setAttribute('aria-selected', String(selected));
     $(`panel-${tab}`).hidden = !selected;
   }
-  if (name === 'history') loadHistoryList(true);
+  if (name === 'history') historyUI.load(true);
 }
 
 function applyModeUI() {
-  const realReady = Boolean(config.real_phone_ready);
+  const realReady = Boolean(envState.config.real_phone_ready);
   const testToggle = $('toggle-test-mode');
   if (!realReady) {
     testToggle.checked = true;
     testToggle.disabled = true;
     testToggle.setAttribute('aria-disabled', 'true');
   } else {
-    testToggle.disabled = Boolean(call);
-    testToggle.setAttribute('aria-disabled', String(Boolean(call)));
+    testToggle.disabled = Boolean(callState.active);
+    testToggle.setAttribute('aria-disabled', String(Boolean(callState.active)));
   }
 
   const testOn = isTestMode();
@@ -183,7 +168,7 @@ function initPipelineBoard() {
 }
 
 function resetModuleCounters() {
-  moduleCounts = Object.fromEntries(MODULES.map(m => [m.id, { in: 0, out: 0 }]));
+  debugState.moduleCounts = Object.fromEntries(MODULES.map(m => [m.id, { in: 0, out: 0 }]));
   for (const m of MODULES) {
     const el = $(`mod-count-${m.id}`);
     if (el) el.textContent = '송 0 · 수 0';
@@ -192,37 +177,37 @@ function resetModuleCounters() {
 }
 
 function pulseModule(id, dir) {
-  if (!moduleCounts[id]) return;
-  moduleCounts[id][dir]++;
+  if (!debugState.moduleCounts[id]) return;
+  debugState.moduleCounts[id][dir]++;
   const countEl = $(`mod-count-${id}`);
-  if (countEl) countEl.textContent = `송 ${moduleCounts[id].out} · 수 ${moduleCounts[id].in}`;
+  if (countEl) countEl.textContent = `송 ${debugState.moduleCounts[id].out} · 수 ${debugState.moduleCounts[id].in}`;
   const node = $(`mod-node-${id}`);
   if (node) {
     node.classList.add('active');
-    clearTimeout(moduleTimers[id]);
-    moduleTimers[id] = setTimeout(() => node.classList.remove('active'), 900);
+    clearTimeout(debugState.moduleTimers[id]);
+    debugState.moduleTimers[id] = setTimeout(() => node.classList.remove('active'), 900);
   }
 }
 
 function refreshControls() {
-  const active = Boolean(call);
+  const active = Boolean(callState.active);
   const testOn = isTestMode();
-  const canStart = !active && !busy && !modelSwitching && Boolean(services.live) && (testOn || Boolean(config.real_phone_ready));
+  const canStart = !active && !callState.busy && !envState.modelSwitching && Boolean(envState.services.live) && (testOn || Boolean(envState.config.real_phone_ready));
   $('phone-start').disabled = !canStart;
-  $('phone-end').disabled = !active || busy;
+  $('phone-end').disabled = !active || callState.busy;
   $('phone-stop-output').disabled = !active;
-  $('mock-shop-enabled').disabled = active || !config.mock_shop_ready;
+  $('mock-shop-enabled').disabled = active || !envState.config.mock_shop_ready;
   $('shop-scenario').disabled = active || !$('mock-shop-enabled').checked;
   $('shop-situation').disabled = active || !$('mock-shop-enabled').checked;
   $('phone-mic').disabled = active;
   $('use-mic').disabled = active;
   $('auto-greeting').disabled = active;
-  $('phone-check').disabled = active || modelSwitching;
-  $('phone-model').disabled = active || busy || modelSwitching || !managedModels;
-  const chosenModel = models.find(m => m.id === $('phone-model').value);
-  $('phone-switch-model').disabled = active || busy || modelSwitching || !managedModels
+  $('phone-check').disabled = active || envState.modelSwitching;
+  $('phone-model').disabled = active || callState.busy || envState.modelSwitching || !envState.managedModels;
+  const chosenModel = envState.models.find(m => m.id === $('phone-model').value);
+  $('phone-switch-model').disabled = active || callState.busy || envState.modelSwitching || !envState.managedModels
     || !chosenModel || !chosenModel.installed || Boolean(chosenModel.translation_only)
-    || chosenModel.id === modelState.active;
+    || chosenModel.id === envState.modelState.active;
   $('inject-phone-wav').disabled = !active;
   $('inject-user-wav').disabled = !active;
   for (const btn of $('shop-sample-buttons').querySelectorAll('button')) btn.disabled = !active;
@@ -246,11 +231,11 @@ async function loadModels() {
     const res = await fetch('/api/models');
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '모델 목록 조회 실패');
-    modelState = data;
-    models = Array.isArray(data.models) ? data.models : [];
-    managedModels = true;
-    const chosen = data.active ?? data.target ?? models.find(m => m.id === $('phone-model').value && m.installed && !m.translation_only)?.id ?? data.default;
-    $('phone-model').replaceChildren(...models.map(m => {
+    envState.modelState = data;
+    envState.models = Array.isArray(data.models) ? data.models : [];
+    envState.managedModels = true;
+    const chosen = data.active ?? data.target ?? envState.models.find(m => m.id === $('phone-model').value && m.installed && !m.translation_only)?.id ?? data.default;
+    $('phone-model').replaceChildren(...envState.models.map(m => {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = `${m.name}${m.default ? ' · 기본' : ''}${m.translation_only ? ' · 번역 전용(전화 불가)' : ''}${m.installed ? '' : ' · 미설치'}`;
@@ -259,14 +244,14 @@ async function loadModels() {
       return opt;
     }));
     if (chosen) $('phone-model').value = chosen;
-    const activeName = models.find(m => m.id === data.active)?.name ?? data.active;
+    const activeName = envState.models.find(m => m.id === data.active)?.name ?? data.active;
     $('phone-model-status').textContent = data.state === 'ready'
       ? `활성: ${activeName} · 미설치 모델은 ./yoyaku models setup ID로 추가`
       : (data.state === 'loading' || data.state === 'stopping')
         ? '모델을 전환하고 있어요…'
         : (data.error ?? '모델을 선택해 적용하세요.');
   } catch {
-    managedModels = false;
+    envState.managedModels = false;
     $('phone-model-status').textContent = '모델 전환을 쓰려면 ./yoyaku serve를 실행해 주세요.';
   }
   refreshControls();
@@ -274,8 +259,8 @@ async function loadModels() {
 
 async function switchModel() {
   const profile = $('phone-model').value;
-  if (call || busy || modelSwitching || !managedModels || !profile || profile === modelState.active) return;
-  modelSwitching = true;
+  if (callState.active || callState.busy || envState.modelSwitching || !envState.managedModels || !profile || profile === envState.modelState.active) return;
+  envState.modelSwitching = true;
   showError('');
   $('phone-model-status').textContent = '기존 모델을 내리고 선택한 모델을 불러오고 있어요…';
   refreshControls();
@@ -288,12 +273,12 @@ async function switchModel() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || '모델 전환에 실패했습니다.');
     await checkHealth();
-    setStatus(`모델 전환 완료 (${modelState.active || profile})`);
+    setStatus(`모델 전환 완료 (${envState.modelState.active || profile})`);
   } catch (err) {
     showError(err.message);
     await loadModels();
   } finally {
-    modelSwitching = false;
+    envState.modelSwitching = false;
     refreshControls();
   }
 }
@@ -301,9 +286,9 @@ async function switchModel() {
 async function checkHealth() {
   try {
     const res = await fetch('/api/health');
-    services = await res.json();
-    $('phone-health').textContent = `모델 ${services.model ?? '꺼짐'} · STT ${services.languages?.includes('ja') ? '한/일 연결됨' : '확인 필요'}${config.mock_shop_ready ? ' · 모의 매장 준비됨' : ''}`;
-    if (!services.live) showError('전화 통역과 모의 매장 테스트에는 범용 LLM과 한국어·일본어 음성 인식이 필요합니다. ./yoyaku serve를 실행해 주세요.');
+    envState.services = await res.json();
+    $('phone-health').textContent = `모델 ${envState.services.model ?? '꺼짐'} · STT ${envState.services.languages?.includes('ja') ? '한/일 연결됨' : '확인 필요'}${envState.config.mock_shop_ready ? ' · 모의 매장 준비됨' : ''}`;
+    if (!envState.services.live) showError('전화 통역과 모의 매장 테스트에는 범용 LLM과 한국어·일본어 음성 인식이 필요합니다. ./yoyaku serve를 실행해 주세요.');
     else showError('');
   } catch {
     showError('로컬 통역 서버에 연결할 수 없습니다.');
@@ -313,7 +298,7 @@ async function checkHealth() {
 }
 
 function syncScenarioDescription() {
-  const scenarios = config.shop_scenarios || [];
+  const scenarios = envState.config.shop_scenarios || [];
   const chosen = scenarios.find(s => s.id === $('shop-scenario').value);
   if (chosen) $('shop-situation').value = chosen.situation;
 }
@@ -322,9 +307,9 @@ async function loadConfig() {
   try {
     const res = await fetch('/api/phone/config');
     if (!res.ok) return;
-    config = await res.json();
-    if (Array.isArray(config.shop_scenarios)) {
-      $('shop-scenario').replaceChildren(...config.shop_scenarios.map(s => {
+    envState.config = await res.json();
+    if (Array.isArray(envState.config.shop_scenarios)) {
+      $('shop-scenario').replaceChildren(...envState.config.shop_scenarios.map(s => {
         const opt = document.createElement('option');
         opt.value = s.id;
         opt.textContent = s.title;
@@ -332,8 +317,8 @@ async function loadConfig() {
       }));
       syncScenarioDescription();
     }
-    if (Array.isArray(config.shop_samples)) {
-      $('shop-sample-buttons').replaceChildren(...config.shop_samples.map(sample => {
+    if (Array.isArray(envState.config.shop_samples)) {
+      $('shop-sample-buttons').replaceChildren(...envState.config.shop_samples.map(sample => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'secondary';
@@ -430,8 +415,8 @@ function buildTurnElement(turn, callId) {
 
 function getOrCreateTurn(track, segId) {
   const key = `${track}:${segId}`;
-  if (!turnMap.has(key)) {
-    turnMap.set(key, {
+  if (!callState.turnMap.has(key)) {
+    callState.turnMap.set(key, {
       key,
       track,
       segment_id: segId,
@@ -445,7 +430,7 @@ function getOrCreateTurn(track, segId) {
       el: null,
     });
   }
-  return turnMap.get(key);
+  return callState.turnMap.get(key);
 }
 
 function renderTurn(turn) {
@@ -458,7 +443,7 @@ function renderTurn(turn) {
     container.append(nextEl);
   }
   turn.el = nextEl;
-  $('badge-turns').textContent = String(turnMap.size);
+  $('badge-turns').textContent = String(callState.turnMap.size);
   container.scrollTop = container.scrollHeight;
 }
 
@@ -606,12 +591,12 @@ function matchesDebugFilter(entry) {
 
 function renderDebugLogs() {
   const list = $('debug-log-list');
-  const filtered = debugLogs.filter(matchesDebugFilter);
+  const filtered = debugState.logs.filter(matchesDebugFilter);
   if (filtered.length === 0) {
     list.replaceChildren();
     const p = document.createElement('p');
     p.className = 'empty';
-    p.textContent = debugLogs.length === 0
+    p.textContent = debugState.logs.length === 0
       ? '통화를 시작하면 모듈 간 모든 전달 과정이 파일 로그(.jsonl)로 기록되며 여기에 표시됩니다.'
       : '현재 필터 조건과 일치하는 모듈 통신 로그가 없습니다.';
     list.append(p);
@@ -626,20 +611,20 @@ function renderDebugLogs() {
 }
 
 function appendDebugLog(entry, livePulse = true) {
-  if (!entry || debugSeenSeq.has(entry.seq)) return;
-  debugSeenSeq.add(entry.seq);
-  debugLogs.push(entry);
-  if (debugLogs.length > 2000) debugLogs.shift();
-  $('badge-logs').textContent = String(debugLogs.length);
+  if (!entry || debugState.seenSeq.has(entry.seq)) return;
+  debugState.seenSeq.add(entry.seq);
+  debugState.logs.push(entry);
+  if (debugState.logs.length > 2000) debugState.logs.shift();
+  $('badge-logs').textContent = String(debugState.logs.length);
   if (livePulse) {
     pulseModule(entry.from, 'out');
     pulseModule(entry.to, 'in');
   } else {
-    if (moduleCounts[entry.from]) moduleCounts[entry.from].out++;
-    if (moduleCounts[entry.to]) moduleCounts[entry.to].in++;
+    if (debugState.moduleCounts[entry.from]) debugState.moduleCounts[entry.from].out++;
+    if (debugState.moduleCounts[entry.to]) debugState.moduleCounts[entry.to].in++;
     for (const id of [entry.from, entry.to]) {
       const el = $(`mod-count-${id}`);
-      if (el && moduleCounts[id]) el.textContent = `송 ${moduleCounts[id].out} · 수 ${moduleCounts[id].in}`;
+      if (el && debugState.moduleCounts[id]) el.textContent = `송 ${debugState.moduleCounts[id].out} · 수 ${debugState.moduleCounts[id].in}`;
     }
   }
   if (isDebugEnabled() && matchesDebugFilter(entry)) {
@@ -650,363 +635,16 @@ function appendDebugLog(entry, livePulse = true) {
   }
 }
 
-async function drawWaveform(canvas, url, audioEl) {
-  const ctx = canvas.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(canvas.clientWidth || 520, 260);
-  const height = 56;
-  canvas.width = width * dpr;
-  canvas.height = height * dpr;
-  ctx.scale(dpr, dpr);
-
-  const renderPlaceholder = msg => {
-    ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = '#f8faf6';
-    ctx.fillRect(0, 0, width, height);
-    ctx.fillStyle = '#7c8b7b';
-    ctx.font = '11px -apple-system, sans-serif';
-    ctx.fillText(msg, 12, 32);
-  };
-  renderPlaceholder('WAV 파형 불러오는 중…');
-
-  try {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error('WAV 로드 실패');
-    const buf = await res.arrayBuffer();
-    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const decoded = await audioCtx.decodeAudioData(buf.slice(0));
-    const data = decoded.getChannelData(0);
-
-    const bars = Math.min(Math.floor(width / 2), 320);
-    const step = Math.max(1, Math.floor(data.length / bars));
-    const peaks = new Float32Array(bars);
-    let maxPeak = 0.01;
-    for (let i = 0; i < bars; i++) {
-      let max = 0;
-      const start = i * step;
-      const end = Math.min(start + step, data.length);
-      for (let j = start; j < end; j++) {
-        const v = Math.abs(data[j]);
-        if (v > max) max = v;
-      }
-      peaks[i] = max;
-      if (max > maxPeak) maxPeak = max;
-    }
-
-    const draw = progress => {
-      ctx.clearRect(0, 0, width, height);
-      ctx.fillStyle = '#fbfcf9';
-      ctx.fillRect(0, 0, width, height);
-      ctx.strokeStyle = '#e5ece2';
-      ctx.beginPath();
-      ctx.moveTo(0, height / 2);
-      ctx.lineTo(width, height / 2);
-      ctx.stroke();
-
-      const barW = width / bars;
-      const playedX = progress * width;
-      for (let i = 0; i < bars; i++) {
-        const amp = Math.max(2, (peaks[i] / maxPeak) * (height * 0.44));
-        const x = i * barW;
-        ctx.fillStyle = x <= playedX ? '#235643' : '#9ab9a4';
-        ctx.fillRect(x, height / 2 - amp, Math.max(1.2, barW - 0.8), amp * 2);
-      }
-      if (progress > 0 && progress < 1) {
-        ctx.strokeStyle = '#ad4e3e';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(playedX, 0);
-        ctx.lineTo(playedX, height);
-        ctx.stroke();
-        ctx.lineWidth = 1;
-      }
-    };
-
-    draw(0);
-    audioEl.addEventListener('timeupdate', () => {
-      const p = audioEl.duration ? audioEl.currentTime / audioEl.duration : 0;
-      draw(p);
-    });
-    audioEl.addEventListener('ended', () => draw(0));
-    canvas.addEventListener('click', ev => {
-      if (!audioEl.duration) return;
-      const rect = canvas.getBoundingClientRect();
-      const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
-      audioEl.currentTime = ratio * audioEl.duration;
-      draw(ratio);
-    });
-  } catch {
-    renderPlaceholder('파형을 표시할 수 없습니다 (아래 플레이어로 재생 가능)');
-  }
-}
-
-function buildWavCard(callId, clip) {
-  const isFull = clip.kind.startsWith('session_');
-  const card = document.createElement('div');
-  card.className = `wav-card${isFull ? ' full-track' : ''}`;
-
-  const head = document.createElement('div');
-  head.className = 'wav-card-head';
-  const title = document.createElement('span');
-  title.className = 'wav-title';
-  title.textContent = clip.label || clip.filename;
-  const meta = document.createElement('span');
-  meta.className = 'wav-meta';
-  meta.textContent = `${clip.filename} · ${clip.sample_rate || 16000}Hz · ${formatDuration(clip.duration_ms)} · ${formatBytes(clip.bytes)}`;
-  head.append(title, meta);
-  card.append(head);
-
-  if (clip.text) {
-    const txt = document.createElement('p');
-    txt.className = 'wav-text';
-    txt.textContent = `발화: ${clip.text}`;
-    card.append(txt);
-  }
-
-  const canvas = document.createElement('canvas');
-  canvas.className = 'wav-canvas';
-  canvas.title = '파형을 클릭해 원하는 지점으로 이동할 수 있습니다';
-
-  const controls = document.createElement('div');
-  controls.className = 'wav-controls';
-  const audio = document.createElement('audio');
-  audio.controls = true;
-  audio.preload = 'metadata';
-  const url = audioURL(callId, clip.filename);
-  audio.src = url;
-
-  const dl = document.createElement('a');
-  dl.className = 'secondary btn-sm';
-  dl.href = audioURL(callId, clip.filename, true);
-  dl.textContent = 'WAV 다운로드';
-
-  controls.append(audio, dl);
-  card.append(canvas, controls);
-  requestAnimationFrame(() => drawWaveform(canvas, url, audio));
-  return card;
-}
-
-function renderHistoryDetail(detail) {
-  const box = $('history-detail');
-  if (!detail || !detail.meta) {
-    box.replaceChildren();
-    const empty = document.createElement('div');
-    empty.className = 'empty';
-    empty.style.padding = '48px 20px';
-    empty.textContent = '세션 정보를 불러오지 못했습니다.';
-    box.append(empty);
-    return;
-  }
-  const { meta, logs = [] } = detail;
-  const frag = document.createDocumentFragment();
-
-  const head = document.createElement('div');
-  head.className = 'history-detail-head';
-  const left = document.createElement('div');
-  const h2 = document.createElement('h2');
-  h2.textContent = meta.id;
-  const sub = document.createElement('div');
-  sub.style.cssText = 'font-size:12px;color:#627564;margin-top:4px';
-  sub.textContent = `${formatTime(meta.started_at)} · 모델 ${meta.model || '—'} · 프리셋 ${meta.shop_scenario || '—'} · 상태 ${meta.status} · 수신 ${meta.stats?.inbound_frames ?? 0}F / 송신 ${meta.stats?.outbound_frames ?? 0}F · mark ${meta.stats?.marks_completed ?? 0}/${meta.stats?.marks_sent ?? 0}`;
-  left.append(h2, sub);
-
-  const actions = document.createElement('div');
-  actions.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
-  if (meta.log_path) {
-    const pathSpan = document.createElement('span');
-    pathSpan.className = 'log-path-pill';
-    pathSpan.textContent = meta.log_path;
-    actions.append(pathSpan);
-  }
-  const dlLog = document.createElement('a');
-  dlLog.className = 'secondary btn-sm';
-  dlLog.href = logURL(meta.id, true);
-  dlLog.textContent = 'module-comm.jsonl 받기';
-  actions.append(dlLog);
-  head.append(left, actions);
-  frag.append(head);
-
-  // 1) 녹음된 WAV 오디오 & 파형
-  const wavSec = document.createElement('section');
-  wavSec.className = 'history-section';
-  const wavH3 = document.createElement('h3');
-  wavH3.textContent = `녹음된 WAV 오디오 파일 (${(meta.audio_files || []).length}개)`;
-  wavSec.append(wavH3);
-
-  const files = meta.audio_files || [];
-  if (files.length === 0) {
-    const p = document.createElement('p');
-    p.style.cssText = 'font-size:12px;color:#748373;margin:0';
-    p.textContent = '저장된 WAV 파일이 없습니다. 통화 중 발화가 확정되거나 통화를 종료하면 전체 트랙 녹음과 발화별 WAV 파일이 저장됩니다.';
-    wavSec.append(p);
-  } else {
-    const fullFiles = files.filter(f => f.kind.startsWith('session_'));
-    const clipFiles = files.filter(f => !f.kind.startsWith('session_'));
-    const grid = document.createElement('div');
-    grid.className = 'wav-grid';
-    for (const clip of [...fullFiles, ...clipFiles]) {
-      grid.append(buildWavCard(meta.id, clip));
-    }
-    wavSec.append(grid);
-  }
-  frag.append(wavSec);
-
-  // 2) 예약 정보 메모 (최종 요약이 있으면 표시)
-  if (meta.reservation_summary) {
-    const sumSec = document.createElement('section');
-    sumSec.className = 'history-section';
-    const status = SUMMARY_STATUS_LABELS[meta.reservation_summary.status] ? meta.reservation_summary.status : 'unconfirmed';
-    const sumH3 = document.createElement('h3');
-    const sumTitle = document.createElement('span');
-    sumTitle.textContent = '예약 정보 메모 (참고용 요약)';
-    const sumBadge = document.createElement('span');
-    sumBadge.className = `summary-badge status-${status}`;
-    sumBadge.textContent = SUMMARY_STATUS_LABELS[status];
-    sumH3.append(sumTitle, sumBadge);
-    const dl = document.createElement('dl');
-    dl.className = 'summary-grid';
-    dl.append(...buildSummaryGridItems(meta.reservation_summary));
-    sumSec.append(sumH3, dl);
-    frag.append(sumSec);
-  }
-
-  // 3) 대화 기록 (원어 + 번역)
-  const turnSec = document.createElement('section');
-  turnSec.className = 'history-section';
-  const turnH3 = document.createElement('h3');
-  turnH3.textContent = `대화 기록 · 원어 + 번역 (${(meta.turns || []).length}턴)`;
-  turnSec.append(turnH3);
-
-  const turns = meta.turns || [];
-  if (turns.length === 0) {
-    const p = document.createElement('p');
-    p.style.cssText = 'font-size:12px;color:#748373;margin:0';
-    p.textContent = '기록된 대화가 없습니다.';
-    turnSec.append(p);
-  } else {
-    const conv = document.createElement('div');
-    conv.style.cssText = 'display:flex;flex-direction:column;gap:12px';
-    for (const t of turns) {
-      conv.append(buildTurnElement(t, meta.id));
-    }
-    turnSec.append(conv);
-  }
-  frag.append(turnSec);
-
-  // 3) 저장된 모듈 통신 파일 로그
-  const logSec = document.createElement('section');
-  logSec.className = 'history-section';
-  const logH3 = document.createElement('h3');
-  const logTitle = document.createElement('span');
-  logTitle.textContent = `저장된 모듈 통신 파일 로그 (${logs.length}건)`;
-  const modSel = document.createElement('select');
-  modSel.style.cssText = 'width:auto;padding:5px 8px;font-size:12px';
-  for (const [val, lbl] of [['', '전체 모듈'], ...MODULES.map(m => [m.id, m.label])]) {
-    const opt = document.createElement('option');
-    opt.value = val;
-    opt.textContent = lbl;
-    modSel.append(opt);
-  }
-  logH3.append(logTitle, modSel);
-  logSec.append(logH3);
-
-  const logList = document.createElement('div');
-  logList.className = 'comm-log-list';
-  logList.style.maxHeight = '420px';
-
-  const drawHistoryLogs = () => {
-    const filterMod = modSel.value;
-    const filtered = logs.filter(e => !filterMod || e.from === filterMod || e.to === filterMod);
-    if (filtered.length === 0) {
-      logList.replaceChildren();
-      const p = document.createElement('p');
-      p.className = 'empty';
-      p.textContent = '표시할 통신 로그가 없습니다.';
-      logList.append(p);
-      return;
-    }
-    const f = document.createDocumentFragment();
-    for (const entry of filtered) {
-      f.append(buildCommEntryElement(entry, meta.id));
-    }
-    logList.replaceChildren(f);
-  };
-  modSel.addEventListener('change', drawHistoryLogs);
-  drawHistoryLogs();
-  logSec.append(logList);
-  frag.append(logSec);
-
-  box.replaceChildren(frag);
-}
-
-async function selectHistorySession(callId) {
-  selectedHistoryId = callId;
-  renderHistorySidebar();
-  try {
-    const res = await fetch(`/api/phone/history/${encodeURIComponent(callId)}`);
-    if (!res.ok) throw new Error('불러오기 실패');
-    const detail = await res.json();
-    renderHistoryDetail(detail);
-  } catch {
-    renderHistoryDetail(null);
-  }
-}
-
-function renderHistorySidebar() {
-  const list = $('history-list');
-  const q = $('history-search').value.trim().toLowerCase();
-  $('badge-history').textContent = String(historySessions.length);
-  const filtered = historySessions.filter(s => {
-    if (!q) return true;
-    return `${s.id} ${s.shop_scenario || ''} ${s.model || ''} ${s.status || ''}`.toLowerCase().includes(q);
-  });
-  if (filtered.length === 0) {
-    list.replaceChildren();
-    const p = document.createElement('p');
-    p.className = 'empty';
-    p.style.cssText = 'padding:18px 8px;font-size:12px';
-    p.textContent = historySessions.length === 0
-      ? '저장된 통화 이력이 아직 없습니다. 통화를 시작하면 자동으로 파일 로그와 녹음 WAV가 저장됩니다.'
-      : '검색 조건과 일치하는 통화 이력이 없습니다.';
-    list.append(p);
-    return;
-  }
-  list.replaceChildren(...filtered.map(s => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `history-item${s.id === selectedHistoryId ? ' selected' : ''}`;
-    const top = document.createElement('div');
-    top.className = 'history-item-top';
-    const id = document.createElement('span');
-    id.className = 'history-item-id';
-    id.textContent = s.id;
-    const badge = document.createElement('span');
-    badge.className = `turn-state ${s.status === 'in-progress' ? 'pending' : 'done'}`;
-    badge.textContent = s.status === 'in-progress' ? '진행 중' : '종료됨';
-    top.append(id, badge);
-
-    const meta = document.createElement('div');
-    meta.className = 'history-item-meta';
-    const modeTag = s.mock_shop_enabled ? `테스트(${s.shop_scenario || 'mock'})` : '수동/실제';
-    meta.textContent = `${formatTime(s.started_at)} · ${modeTag} · 대화 ${s.turn_count ?? 0} · 로그 ${s.log_count ?? 0} · WAV ${s.audio_count ?? 0}`;
-    btn.append(top, meta);
-    btn.addEventListener('click', () => selectHistorySession(s.id));
-    return btn;
-  }));
-}
-
-async function loadHistoryList(autoSelect = false) {
-  try {
-    const res = await fetch('/api/phone/history');
-    if (!res.ok) return;
-    const data = await res.json();
-    historySessions = Array.isArray(data.sessions) ? data.sessions : [];
-    renderHistorySidebar();
-    if (autoSelect && historySessions.length > 0 && (!selectedHistoryId || !historySessions.some(s => s.id === selectedHistoryId))) {
-      await selectHistorySession(historySessions[0].id);
-    }
-  } catch {}
-}
+const historyUI = createHistoryController({
+  $,
+  modules: MODULES,
+  summaryStatusLabels: SUMMARY_STATUS_LABELS,
+  buildSummaryGridItems,
+  buildTurnElement,
+  buildCommEntryElement,
+  audioURL,
+  logURL,
+});
 
 function renderStats(info) {
   if (!info) return;
@@ -1027,9 +665,9 @@ function renderStats(info) {
 }
 
 async function pollStats() {
-  if (!call) return;
+  if (!callState.active) return;
   try {
-    const res = await fetch(`/api/phone/calls/${call.id}`);
+    const res = await fetch(`/api/phone/calls/${callState.active.id}`);
     if (!res.ok) return;
     const info = await res.json();
     renderStats(info);
@@ -1046,7 +684,7 @@ function handleEvent(ev) {
     if (Array.isArray(ev.logs)) {
       for (const entry of ev.logs) appendDebugLog(entry, false);
     }
-    if (turnMap.size === 0 && Array.isArray(ev.meta?.turns)) {
+    if (callState.turnMap.size === 0 && Array.isArray(ev.meta?.turns)) {
       for (const saved of ev.meta.turns) {
         const t = getOrCreateTurn(saved.track, saved.segment_id);
         t.original = saved.original || '';
@@ -1078,7 +716,7 @@ function handleEvent(ev) {
     const clip = ev.clip;
     if (clip.segment_id && (clip.track === 'user' || clip.track === 'shop')) {
       const key = `${clip.track}:${clip.segment_id}`;
-      const existing = turnMap.get(key);
+      const existing = callState.turnMap.get(key);
       if (existing) {
         attachAudioToTurn(existing, clip.filename);
         renderTurn(existing);
@@ -1087,9 +725,9 @@ function handleEvent(ev) {
     return;
   }
 
-  if (ev.type === 'audio.processed' && ev.track === 'user') { micCapture?.buffer.ack(ev.window_id, ev.sequence, ev.reason); return; }
-  if (ev.type === 'audio.consume' && ev.track === 'user') { micCapture?.buffer.consume(ev.window_id, ev.through_samples); return; }
-  if (ev.type === 'audio.discard' && ev.track === 'user') { micCapture?.buffer.discard(ev.window_id); return; }
+  if (ev.type === 'audio.processed' && ev.track === 'user') { callState.micCapture?.buffer.ack(ev.window_id, ev.sequence, ev.reason); return; }
+  if (ev.type === 'audio.consume' && ev.track === 'user') { callState.micCapture?.buffer.consume(ev.window_id, ev.through_samples); return; }
+  if (ev.type === 'audio.discard' && ev.track === 'user') { callState.micCapture?.buffer.discard(ev.window_id); return; }
   if (ev.type === 'mock_shop.thinking') { setStatus('가상 매장 직원이 답을 생각하고 있어요…', 'live'); return; }
   if (ev.type === 'mock_shop.spoke') { setStatus('매장 직원이 8 kHz 전화 음성으로 말하고 있어요…', 'live'); pollStats(); return; }
   if (ev.type === 'phone.attached') { setStatus('전화 회선 연결됨', 'live'); pollStats(); return; }
@@ -1097,16 +735,16 @@ function handleEvent(ev) {
   if (ev.type === 'phone.status') { setStatus(`통화 상태: ${ev.status}`); pollStats(); return; }
   if (ev.type === 'recovery') {
     if (ev.track === 'user') {
-      userTranslating = false;
-      activeOutboundSeqs.clear();
+      callState.userTranslating = false;
+      callState.activeOutboundSeqs.clear();
     }
     showError(ev.message ?? '통역 복구 안내가 도착했습니다.');
     return;
   }
   if (ev.type === 'error') { cleanup(ev.message || '전화 브리지 오류가 발생했습니다.'); return; }
   if (ev.type === 'playback.clear') {
-    userTranslating = false;
-    activeOutboundSeqs.clear();
+    callState.userTranslating = false;
+    callState.activeOutboundSeqs.clear();
     if (ev.reason === 'barge_in') {
       setStatus('자동 끼어들기 · 이전 일본어 송출 중단 후 새 발화 듣는 중', 'live');
     }
@@ -1126,7 +764,7 @@ function handleEvent(ev) {
     if (Array.isArray(ev.warnings)) turn.warnings = ev.warnings;
     else if (ev.type === 'transcript') turn.warnings = [];
     if (ev.type === 'source.commit') {
-      if (ev.track === 'user') userTranslating = true;
+      if (ev.track === 'user') callState.userTranslating = true;
       turn.status = '안정된 의미 구간 확정 (R)';
       turn.stateTone = 'pending';
     } else {
@@ -1155,8 +793,8 @@ function handleEvent(ev) {
     if (ev.source_text) turn.original = ev.source_text;
     turn.translated = ev.full_text || ev.text || turn.translated;
     const isFinal = ev.final_chunk !== false;
-    if (ev.sequence !== undefined && ev.sequence !== null) activeOutboundSeqs.add(ev.sequence);
-    if (isFinal) userTranslating = false;
+    if (ev.sequence !== undefined && ev.sequence !== null) callState.activeOutboundSeqs.add(ev.sequence);
+    if (isFinal) callState.userTranslating = false;
     turn.provisional = !isFinal;
     if (Array.isArray(ev.warnings)) turn.warnings = ev.warnings;
     else if (isFinal) turn.warnings = [];
@@ -1175,7 +813,7 @@ function handleEvent(ev) {
     renderTurn(turn);
   } else if (ev.type === 'playback.completed') {
     const turn = getOrCreateTurn('user', ev.segment_id);
-    if (ev.sequence !== undefined && ev.sequence !== null) activeOutboundSeqs.delete(ev.sequence);
+    if (ev.sequence !== undefined && ev.sequence !== null) callState.activeOutboundSeqs.delete(ev.sequence);
     const isFinal = ev.final_chunk !== false;
     turn.provisional = !isFinal;
     turn.status = isFinal ? '매장에 전달 완료 (mark 확인)' : '앞 절 전달 완료 · 다음 절 송출 중';
@@ -1184,8 +822,8 @@ function handleEvent(ev) {
     pollStats();
   } else if (ev.type === 'playback.cancelled') {
     const turn = getOrCreateTurn('user', ev.segment_id);
-    userTranslating = false;
-    activeOutboundSeqs.clear();
+    callState.userTranslating = false;
+    callState.activeOutboundSeqs.clear();
     turn.provisional = false;
     turn.status = '일본어 송출 중단됨 (clear)';
     turn.stateTone = 'cancelled';
@@ -1212,11 +850,11 @@ async function sendMicWindow(callId, meta, wav) {
 }
 
 async function startCall() {
-  if (!isTestMode() && !config.real_phone_ready) {
+  if (!isTestMode() && !envState.config.real_phone_ready) {
     showError('실제 전화 회선(Twilio/SIP) 연동 전에는 테스트 모드에서만 통화를 시작할 수 있습니다.');
     return;
   }
-  busy = true;
+  callState.busy = true;
   showError('');
   setStatus('모의 매장 전화 연결 중…', 'warn');
   refreshControls();
@@ -1251,80 +889,80 @@ async function startCall() {
       micStream?.getTracks().forEach(t => t.stop());
       throw new Error(data.error || '통화 세션을 시작하지 못했습니다.');
     }
-    call = data;
-    lastCallId = data.id;
-    userTranslating = false;
-    activeOutboundSeqs.clear();
-    bargeInInFlight = false;
-    turnMap.clear();
-    debugLogs = [];
-    debugSeenSeq.clear();
+    callState.active = data;
+    callState.lastId = data.id;
+    callState.userTranslating = false;
+    callState.activeOutboundSeqs.clear();
+    callState.bargeInInFlight = false;
+    callState.turnMap.clear();
+    debugState.logs = [];
+    debugState.seenSeq.clear();
     resetModuleCounters();
     $('badge-turns').textContent = '0';
     $('badge-logs').textContent = '0';
     $('phone-conversation').replaceChildren();
     renderLiveSummary(null);
     renderDebugLogs();
-    renderStats(call);
+    renderStats(callState.active);
 
-    events = new EventSource(`/api/phone/calls/${call.id}/events`);
-    events.onmessage = event => handleEvent(JSON.parse(event.data));
-    events.onerror = () => { if (call) setStatus('이벤트 스트림 재연결 중…', 'warn'); };
+    callState.events = new EventSource(`/api/phone/calls/${callState.active.id}/events`);
+    callState.events.onmessage = event => handleEvent(JSON.parse(event.data));
+    callState.events.onerror = () => { if (callState.active) setStatus('이벤트 스트림 재연결 중…', 'warn'); };
 
     if (micStream) {
-      const activeId = call.id;
-      micCapture = await captureContinuous({
+      const activeId = callState.active.id;
+      callState.micCapture = await captureContinuous({
         stream: micStream,
         track: 'user',
         onError: msg => cleanup(msg),
         onLevel: level => { $('phone-user-level').style.width = `${Math.round(level * 100)}%`; },
-        shouldBargeIn: () => Boolean(call) && call.id === activeId && $('auto-barge-in').checked && !bargeInInFlight && (userTranslating || activeOutboundSeqs.size > 0),
+        shouldBargeIn: () => Boolean(callState.active) && callState.active.id === activeId && $('auto-barge-in').checked && !callState.bargeInInFlight && (callState.userTranslating || callState.activeOutboundSeqs.size > 0),
         onBargeIn: () => triggerAutoBargeIn(activeId),
         onWindow: (meta, wav) => {
-          if (!call || call.id !== activeId) return;
-          sendMicWindow(activeId, meta, wav).catch(err => { if (call?.id === activeId) showError(err.message); });
+          if (!callState.active || callState.active.id !== activeId) return;
+          sendMicWindow(activeId, meta, wav).catch(err => { if (callState.active?.id === activeId) showError(err.message); });
         },
       });
     }
-    statsTimer = setInterval(pollStats, 1200);
+    callState.statsTimer = setInterval(pollStats, 1200);
     setStatus('통화 진행 중 · 한국어로 말해 보세요', 'live');
-    loadHistoryList(false);
+    historyUI.load(false);
   } catch (err) {
     await cleanup(err.name === 'NotAllowedError' ? '마이크 권한을 허용해 주세요.' : err.message);
   } finally {
-    busy = false;
+    callState.busy = false;
     refreshControls();
   }
 }
 
 async function triggerAutoBargeIn(activeId) {
-  if (!call || call.id !== activeId || bargeInInFlight) return;
-  bargeInInFlight = true;
-  userTranslating = false;
-  activeOutboundSeqs.clear();
+  if (!callState.active || callState.active.id !== activeId || callState.bargeInInFlight) return;
+  callState.bargeInInFlight = true;
+  callState.userTranslating = false;
+  callState.activeOutboundSeqs.clear();
   // /stop이 서버에 반영되기 전에 새 윈도우가 먼저 도착하지 않도록 잠시만 전송을 보류한다(앞부분 음성은 유지).
-  micCapture?.buffer.pauseSending();
+  callState.micCapture?.buffer.pauseSending();
   setStatus('자동 끼어들기 · 이전 일본어 송출 중단 중…', 'live');
   try {
-    const command_id = `phone-barge-${++stopSeq}`;
+    const command_id = `phone-barge-${++callState.stopSeq}`;
     await fetch(`/api/phone/calls/${activeId}/stop`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ command_id, reason: 'barge_in' }),
     });
   } catch {} finally {
-    bargeInInFlight = false;
-    if (call?.id === activeId) micCapture?.buffer.resumeSending();
+    callState.bargeInInFlight = false;
+    if (callState.active?.id === activeId) callState.micCapture?.buffer.resumeSending();
   }
 }
 
 async function stopOutput() {
-  if (!call) return;
-  userTranslating = false;
-  activeOutboundSeqs.clear();
-  micCapture?.buffer.discard();
-  const command_id = `phone-stop-${++stopSeq}`;
-  const res = await fetch(`/api/phone/calls/${call.id}/stop`, {
+  if (!callState.active) return;
+  callState.userTranslating = false;
+  callState.activeOutboundSeqs.clear();
+  callState.micCapture?.buffer.discard();
+  const command_id = `phone-stop-${++callState.stopSeq}`;
+  const res = await fetch(`/api/phone/calls/${callState.active.id}/stop`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ command_id, reason: 'user_requested' }),
@@ -1336,46 +974,46 @@ async function stopOutput() {
 }
 
 async function endCall() {
-  if (!call) return;
-  busy = true;
+  if (!callState.active) return;
+  callState.busy = true;
   refreshControls();
-  const id = call.id;
+  const id = callState.active.id;
   try {
     await fetch(`/api/phone/calls/${id}/end`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
   } catch {}
   await cleanup('');
-  busy = false;
+  callState.busy = false;
   refreshControls();
-  selectedHistoryId = id;
-  await loadHistoryList(false);
+  historyUI.setSelectedId(id);
+  await historyUI.load(false);
   if (!$('panel-history').hidden) {
-    await selectHistorySession(id);
+    await historyUI.select(id);
   }
 }
 
 async function cleanup(message = '') {
-  clearInterval(statsTimer);
-  statsTimer = null;
-  call = null;
-  userTranslating = false;
-  activeOutboundSeqs.clear();
-  bargeInInFlight = false;
-  events?.close();
-  events = null;
-  const oldMic = micCapture;
-  micCapture = null;
+  clearInterval(callState.statsTimer);
+  callState.statsTimer = null;
+  callState.active = null;
+  callState.userTranslating = false;
+  callState.activeOutboundSeqs.clear();
+  callState.bargeInInFlight = false;
+  callState.events?.close();
+  callState.events = null;
+  const oldMic = callState.micCapture;
+  callState.micCapture = null;
   if (oldMic) await oldMic.cancel().catch(() => {});
   $('phone-user-level').style.width = '0%';
   setStatus(message ? '통화 중지' : '통화 종료', message ? 'warn' : '');
   if (message) showError(message);
   refreshControls();
-  loadHistoryList(false);
+  historyUI.load(false);
 }
 
 async function triggerShopSay(text) {
-  if (!call) return;
+  if (!callState.active) return;
   showError('');
-  const res = await fetch(`/api/phone/calls/${call.id}/shop-say`, {
+  const res = await fetch(`/api/phone/calls/${callState.active.id}/shop-say`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
@@ -1387,9 +1025,9 @@ async function triggerShopSay(text) {
 async function uploadWav(kind, input) {
   const file = input.files[0];
   input.value = '';
-  if (!file || !call) return;
+  if (!file || !callState.active) return;
   showError('');
-  const path = kind === 'phone' ? `/api/phone/calls/${call.id}/inject-phone` : `/api/phone/calls/${call.id}/inject-user`;
+  const path = kind === 'phone' ? `/api/phone/calls/${callState.active.id}/inject-phone` : `/api/phone/calls/${callState.active.id}/inject-user`;
   const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: await file.arrayBuffer() });
   const data = await res.json();
   if (!res.ok) showError(data.error || 'WAV 오디오 주입에 실패했습니다.');
@@ -1421,10 +1059,10 @@ $('debug-filter-module').addEventListener('change', renderDebugLogs);
 $('debug-filter-track').addEventListener('change', renderDebugLogs);
 $('debug-filter-query').addEventListener('input', renderDebugLogs);
 $('debug-hide-ack').addEventListener('change', renderDebugLogs);
-$('history-refresh').addEventListener('click', () => loadHistoryList(true));
-$('history-search').addEventListener('input', renderHistorySidebar);
+$('history-refresh').addEventListener('click', () => historyUI.load(true));
+$('history-search').addEventListener('input', historyUI.renderSidebar);
 window.addEventListener('pagehide', () => {
-  if (call) navigator.sendBeacon?.(`/api/phone/calls/${call.id}/end`, '{}');
+  if (callState.active) navigator.sendBeacon?.(`/api/phone/calls/${callState.active.id}/end`, '{}');
 });
 
 initPipelineBoard();
@@ -1432,4 +1070,4 @@ applyModeUI();
 await loadConfig();
 await listMics();
 await checkHealth();
-await loadHistoryList(false);
+await historyUI.load(false);

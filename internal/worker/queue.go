@@ -8,6 +8,9 @@ import (
 	"yoyaku/internal/interpreter"
 )
 
+// ErrQueueFull은 로컬 추론 대기열이 상한에 도달하고 밀어낼 더 낮은 우선순위 작업도 없을 때 반환한다.
+var ErrQueueFull = errors.New("Local inference queue is full")
+
 const (
 	prioritySummary      = 1 // 비동기 예약 정보 요약 (유휴 시점 전용)
 	priorityProvisional  = 2 // 점원 잠정 자막
@@ -202,7 +205,7 @@ func (q *queue) doWith(ctx context.Context, opts enqueueOptions, fn func(context
 		}
 		if victim == -1 {
 			q.mu.Unlock()
-			return nil, errors.New("Local inference queue is full")
+			return nil, ErrQueueFull
 		}
 		evicted := q.pending[victim]
 		copy(q.pending[victim:], q.pending[victim+1:])

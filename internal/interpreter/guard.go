@@ -9,12 +9,9 @@ import (
 )
 
 var (
-	// 예약 대화에서 자주 오인식되는 음성 인식 패턴(원문은 절대 임의 수정하지 않고 경고만 붙인다).
+	// 실제 통화·벤치마크에서 관찰된 음성 인식 오인식 패턴만 경고한다(원문은 절대 임의 수정하지 않는다).
 	reASRKoreanChild = regexp.MustCompile(`어린\s*(?:\d+|한|두|세|네|다섯|여섯)\s*(?:명|분)`)
-	reASRTempDrug    = regexp.MustCompile(`(?:임시\s*약|가예\s*약|예약\s*약)`)
 	reASRJaKariYaku  = regexp.MustCompile(`(?:仮余薬|仮与薬|余薬|予約薬)`)
-	reASRJaManseki   = regexp.MustCompile(`(?:満石|万席|万石)`)
-	reASRJaCancelQty = regexp.MustCompile(`キャンセル量`)
 
 	// 숫자 추출용 정규식
 	reArabicNum = regexp.MustCompile(`\d+(?:,\d{3})*`)
@@ -262,33 +259,12 @@ func CheckASRSuspicion(track, text string) []Warning {
 				Message:  "원문에 '어린'이 인식되었습니다('어른' 오인식 가능). 맞는지 확인해 주세요.",
 			})
 		}
-		if reASRTempDrug.MatchString(text) {
-			warnings = append(warnings, Warning{
-				Code:     "asr_suspicious",
-				Severity: "warn",
-				Message:  "원문에 예약과 어색한 단어('약')가 인식되었습니다. 원문을 확인해 주세요.",
-			})
-		}
 	} else if track == "shop" {
 		if reASRJaKariYaku.MatchString(text) {
 			warnings = append(warnings, Warning{
 				Code:     "asr_suspicious",
 				Severity: "warn",
 				Message:  "일본어 인식에 '仮余薬' 등 오인식 의심 단어가 있습니다('仮予約' 가능). 원문을 확인해 주세요.",
-			})
-		}
-		if reASRJaManseki.MatchString(text) {
-			warnings = append(warnings, Warning{
-				Code:     "asr_suspicious",
-				Severity: "warn",
-				Message:  "일본어 인식에 '満石/万席' 오인식 의심 단어가 있습니다('満席' 가능). 원문을 확인해 주세요.",
-			})
-		}
-		if reASRJaCancelQty.MatchString(text) {
-			warnings = append(warnings, Warning{
-				Code:     "asr_suspicious",
-				Severity: "warn",
-				Message:  "일본어 인식에 'キャンセル量'이 들어갔습니다('キャンセル料' 가능). 원문을 확인해 주세요.",
 			})
 		}
 	}

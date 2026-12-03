@@ -35,45 +35,6 @@ func makeUtteranceWAV(t *testing.T, utterances []float64, gapSec float64) []byte
 	return pcm.Encode(samples)
 }
 
-func TestStreamBufferAccumulatesAndConsumesPrefix(t *testing.T) {
-	b := newStreamBuffer("shop", 900)
-	voiceFrame := make([]float32, 1600)
-	for i := range voiceFrame {
-		voiceFrame[i] = float32(math.Sin(2*math.Pi*600*float64(i)/16000)) * 0.25
-	}
-	silentFrame := make([]float32, 1600)
-	var first *windowPayload
-	for i := 0; i < 12; i++ {
-		p, err := b.add(voiceFrame)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p != nil && first == nil {
-			first = p
-		}
-	}
-	if first == nil || first.WindowID != "shop-1" || first.Sequence != 1 || first.Samples < 14400 {
-		t.Fatalf("unexpected first window: %#v", first)
-	}
-	// 앞부분 8,000샘플만 덜어내면 다음 윈도우 ID(shop-2)로 넘어가고 뒷부분 오디오를 남겨야 한다.
-	b.ack(first.WindowID, first.Sequence, "processed")
-	next := b.consume("shop-1", 8000)
-	if b.id() != "shop-2" || b.frames == 0 {
-		t.Fatalf("tail audio lost after prefix consume: id=%s frames=%d", b.id(), b.frames)
-	}
-	if next != nil && next.WindowID != "shop-2" {
-		t.Fatalf("unexpected window after consume: %#v", next)
-	}
-	// 전체를 덜어내면 버퍼가 비고 이후 무음은 프리버퍼로만 쌓인다.
-	b.consume(b.id(), b.frames)
-	if b.frames != 0 {
-		t.Fatalf("expected empty buffer, got %d frames", b.frames)
-	}
-	if p, err := b.add(silentFrame); err != nil || p != nil {
-		t.Fatalf("silence triggered send: %#v %v", p, err)
-	}
-}
-
 func TestReplayAudioStreamsDegradedWAVAndSavesReport(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

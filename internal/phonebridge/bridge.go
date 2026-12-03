@@ -17,7 +17,7 @@ import (
 // *interpreter.Session이 이 인터페이스를 그대로 만족한다.
 type Translator interface {
 	Observe(meta interpreter.Audio, rec interpreter.Recognition) error
-	StopOutput(commandID string) error
+	StopOutput(commandID, reason string) error
 	Cleared(commandID string)
 	Events() <-chan interpreter.Event
 	Done() <-chan struct{}
@@ -315,12 +315,10 @@ func (b *Bridge) SendUserAudio(meta interpreter.Audio, wav []byte) error {
 	if meta.Track != "user" {
 		return errors.New("user audio must use track=user")
 	}
+	b.mu.Lock()
+	b.userBuf.AdvancePast(meta.WindowID)
+	b.mu.Unlock()
 	return b.transcribeAndObserve(meta, wav)
-}
-
-// ObserveText는 이미 텍스트화된 인식 결과를 번역 모듈에 직접 전달한다(테스트나 외부 STT 연결용).
-func (b *Bridge) ObserveText(meta interpreter.Audio, rec interpreter.Recognition) error {
-	return b.translator.Observe(meta, rec)
 }
 
 // transcribeAndObserve는 같은 트랙의 STT가 이미 진행 중이면 busy로 돌려보내 동시 인식을 막고,
@@ -509,7 +507,7 @@ func (b *Bridge) FeedUserPCM(samples16k []float32) error {
 			Summary: fmt.Sprintf("사용자 음성 감지로 자동 끼어들기(barge-in) 중단 (command=%s)", bargeCmd),
 			Payload: map[string]any{"command_id": bargeCmd},
 		})
-		_ = b.StopOutputWithReason(bargeCmd, "barge_in", true)
+		_ = b.StopOutput(bargeCmd, "barge_in")
 	}
 
 	b.mu.Lock()
@@ -561,32 +559,21 @@ func (b *Bridge) FeedUserWAV(ctx context.Context, wav []byte, pace time.Duration
 	return nil
 }
 
-// StopOutput은 사용자의 일본어 송출 중단 요청을 번역 모듈에 전달하고 내부 사용자 버퍼를 비운다.
-func (b *Bridge) StopOutput(commandID string) error {
-	return b.StopOutputWithReason(commandID, "user_requested", false)
-}
-
-// StopOutputWithReason은 중단 사유와 버퍼 보존 여부(자동 끼어들기 시 true)를 지정해 송출을 중단한다.
-func (b *Bridge) StopOutputWithReason(commandID, reason string, preserveUserBuffer bool) error {
+// StopOutput은 지정한 사유(user_requested | barge_in 등)로 사용자의 일본어 송출을 중단한다.
+// barge_in이면 이미 쌓인 새 발화 오디오를 버리지 않고 다음 윈도우 번호로 이어서 전송한다.
+func (b *Bridge) StopOutput(commandID, reason string) error {
 	if reason == "" {
 		reason = "user_requested"
 	}
 	b.mu.Lock()
-	if preserveUserBuffer {
+	if reason == "barge_in" {
 		b.userBuf.ReopenWindow()
+		b.stats.BargeIns++
 	} else {
 		b.userBuf.Discard("")
 	}
-	if reason == "barge_in" {
-		b.stats.BargeIns++
-	}
 	b.mu.Unlock()
-	if r, ok := b.translator.(interface {
-		StopOutputWithReason(commandID, reason string) error
-	}); ok {
-		return r.StopOutputWithReason(commandID, reason)
-	}
-	return b.translator.StopOutput(commandID)
+	return b.translator.StopOutput(commandID, reason)
 }
 
 // HandlePhoneMark는 전화 회선에서 재생 완료(mark)를 받으면 대기 중인 송출을 완료로 알린다.

@@ -2,6 +2,7 @@ package phonebridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -30,15 +31,78 @@ type ReservationSummary struct {
 	TurnCount          int     `json:"turn_count,omitempty"`
 }
 
-// ReservationSummarizer는 확정된 대화 턴을 받아 구조화된 예약 정보 요약을 돌려준다.
-type ReservationSummarizer interface {
-	Summarize(ctx context.Context, turns []interpreter.Turn, model string) (ReservationSummary, error)
+// SummarizeFunc는 확정된 대화 턴을 받아 구조화된 예약 정보 요약을 돌려주는 함수 타입이다.
+type SummarizeFunc func(ctx context.Context, turns []interpreter.Turn, model string) (ReservationSummary, error)
+
+// BuildSummaryPayload는 확정 대화 이력을 최근 20턴·턴당 400자로 정리해 LLM 입력 JSON 문자열을 만든다.
+func BuildSummaryPayload(turns []interpreter.Turn) (string, error) {
+	if len(turns) > 20 {
+		turns = turns[len(turns)-20:]
+	}
+	clean := make([]interpreter.Turn, 0, len(turns))
+	for _, t := range turns {
+		text := strings.TrimSpace(t.Text)
+		if text == "" || (t.Speaker != "shop" && t.Speaker != "user") {
+			continue
+		}
+		r := []rune(text)
+		if len(r) > 400 {
+			text = string(r[:400])
+		}
+		clean = append(clean, interpreter.Turn{Speaker: t.Speaker, Text: text})
+	}
+	if len(clean) == 0 {
+		return "", errors.New("Empty dialogue turns")
+	}
+	data, err := json.Marshal(map[string]any{"turns": clean})
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
-type ReservationSummarizerFunc func(ctx context.Context, turns []interpreter.Turn, model string) (ReservationSummary, error)
-
-func (f ReservationSummarizerFunc) Summarize(ctx context.Context, turns []interpreter.Turn, model string) (ReservationSummary, error) {
-	return f(ctx, turns, model)
+// ParseReservationSummary는 LLM이 출력한 JSON 문자열에서 사용자 참고용 예약 요약 필드를 정규화해 파싱한다.
+func ParseReservationSummary(raw string) (ReservationSummary, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "```") {
+		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+			s = s[nl+1:]
+		}
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+	}
+	start := strings.IndexByte(s, '{')
+	end := strings.LastIndexByte(s, '}')
+	if start < 0 || end <= start {
+		return ReservationSummary{}, errors.New("Invalid reservation summary JSON")
+	}
+	var out ReservationSummary
+	if err := json.Unmarshal([]byte(s[start:end+1]), &out); err != nil {
+		return ReservationSummary{}, err
+	}
+	switch strings.TrimSpace(out.Status) {
+	case "unconfirmed", "requested", "waitlist", "confirmed_by_shop", "cancelled":
+		out.Status = strings.TrimSpace(out.Status)
+	default:
+		out.Status = "unconfirmed"
+	}
+	trimField := func(v string) string {
+		v = strings.TrimSpace(v)
+		r := []rune(v)
+		if len(r) > 120 {
+			return string(r[:120])
+		}
+		return v
+	}
+	out.Date = trimField(out.Date)
+	out.Time = trimField(out.Time)
+	out.PartySize = trimField(out.PartySize)
+	out.Seating = trimField(out.Seating)
+	out.Name = trimField(out.Name)
+	out.Phone = trimField(out.Phone)
+	out.Allergies = trimField(out.Allergies)
+	out.CancellationPolicy = trimField(out.CancellationPolicy)
+	out.Notes = trimField(out.Notes)
+	return out, nil
 }
 
 // ReservationTracker는 확정된 대화(source.commit)를 모아 두었다가 LLM 큐가 한가할 때만
@@ -47,7 +111,7 @@ type ReservationTracker struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	model      string
-	summarizer ReservationSummarizer
+	summarize  SummarizeFunc
 	debounce   time.Duration
 	retryDelay time.Duration
 	recorder   *SessionRecorder
@@ -64,8 +128,8 @@ type ReservationTracker struct {
 	wg        sync.WaitGroup
 }
 
-func NewReservationTracker(parent context.Context, model string, summarizer ReservationSummarizer, debounce time.Duration, rec *SessionRecorder, emit func(interpreter.Event)) *ReservationTracker {
-	if summarizer == nil {
+func NewReservationTracker(parent context.Context, model string, summarize SummarizeFunc, debounce time.Duration, rec *SessionRecorder, emit func(interpreter.Event)) *ReservationTracker {
+	if summarize == nil {
 		return nil
 	}
 	if debounce <= 0 {
@@ -76,7 +140,7 @@ func NewReservationTracker(parent context.Context, model string, summarizer Rese
 		ctx:        ctx,
 		cancel:     cancel,
 		model:      model,
-		summarizer: summarizer,
+		summarize:  summarize,
 		debounce:   debounce,
 		retryDelay: 900 * time.Millisecond,
 		recorder:   rec,
@@ -159,7 +223,7 @@ func (t *ReservationTracker) runOnce() {
 	callCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 	defer cancel()
 
-	summary, err := t.summarizer.Summarize(callCtx, turns, t.model)
+	summary, err := t.summarize(callCtx, turns, t.model)
 	if err != nil {
 		if errors.Is(err, interpreter.ErrDeferred) {
 			// 실시간 통역 작업이 진행 중이면 방해하지 않고 잠시 뒤 유휴 시점에 다시 시도한다.

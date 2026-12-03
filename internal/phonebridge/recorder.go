@@ -398,7 +398,7 @@ func (r *SessionRecorder) SaveClip(kind, track, label, text, segmentID string, w
 	}
 	filename := fmt.Sprintf("%03d_%s_%s.wav", r.clipSeq, sanitizeFilePart(kind), safeSeg)
 	fullPath := filepath.Join(r.audio, filename)
-	if err := os.WriteFile(fullPath, wav, 0o644); err != nil {
+	if err := writeFileAtomic(fullPath, wav, 0o644); err != nil {
 		r.mu.Unlock()
 		return AudioClip{}, err
 	}
@@ -615,7 +615,7 @@ func (r *SessionRecorder) Finalize(status string, stats BridgeStats) {
 			return
 		}
 		wav := encodePCM16WAV(pcmSamples, 16000)
-		if err := os.WriteFile(filepath.Join(r.audio, filename), wav, 0o644); err != nil {
+		if err := writeFileAtomic(filepath.Join(r.audio, filename), wav, 0o644); err != nil {
 			return
 		}
 		rate, dur := inspectWAVMeta(wav)
@@ -657,11 +657,80 @@ func (r *SessionRecorder) writeMetaLocked() {
 	if err != nil {
 		return
 	}
-	tmp := filepath.Join(r.dir, "meta.json.tmp")
-	dst := filepath.Join(r.dir, "meta.json")
-	if err := os.WriteFile(tmp, data, 0o644); err == nil {
-		_ = os.Rename(tmp, dst)
+	_ = writeFileAtomic(filepath.Join(r.dir, "meta.json"), data, 0o644)
+}
+
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// RecoverStaleSessions는 서버 비정상 종료로 in-progress 상태로 남은 세션 메타를
+// interrupted로 정리한다. 이미 완료·중단된 세션은 건드리지 않아 여러 번 호출해도 같은 상태로 수렴한다.
+func RecoverStaleSessions(logDir string) error {
+	if logDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	now := time.Now().Format(time.RFC3339Nano)
+	for _, entry := range entries {
+		if !entry.IsDir() || !isSafeSessionID(entry.Name()) {
+			continue
+		}
+		metaPath := filepath.Join(logDir, entry.Name(), "meta.json")
+		raw, err := os.ReadFile(metaPath)
+		if err != nil {
+			continue
+		}
+		var meta SessionMeta
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			continue
+		}
+		if meta.Status != "in-progress" {
+			continue
+		}
+		meta.Status = "interrupted"
+		if meta.EndedAt == "" {
+			meta.EndedAt = now
+		}
+		data, err := json.MarshalIndent(meta, "", "  ")
+		if err != nil {
+			continue
+		}
+		_ = writeFileAtomic(metaPath, data, 0o644)
+	}
+	return nil
 }
 
 func ListSessionHistory(logDir string) ([]SessionMeta, error) {
