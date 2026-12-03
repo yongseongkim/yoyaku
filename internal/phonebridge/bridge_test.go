@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -693,28 +694,23 @@ func TestReservationTrackerDefersWhenBusyAndPersistsSummaryAndWarnings(t *testin
 	}
 }
 
-type streamingPhoneTranslatorBackend struct {
-	textOnlyInterpreterBackend
-	stream func(context.Context, interpreter.TranslationInput, string, func(string)) (interpreter.Result, error)
-}
-
-func (b *streamingPhoneTranslatorBackend) TranslateStream(ctx context.Context, in interpreter.TranslationInput, model string, onDelta func(string)) (interpreter.Result, error) {
-	return b.stream(ctx, in, model, onDelta)
-}
-
 func TestMultiChunkStreamingTTSCallsOnPhoneDeliveredOnceAndAutoBargeInPreservesAudio(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	var clock atomic.Int64
-	backend := &streamingPhoneTranslatorBackend{
-		stream: func(_ context.Context, in interpreter.TranslationInput, _ string, onDelta func(string)) (interpreter.Result, error) {
+	backend := &textOnlyInterpreterBackend{
+		translate: func(_ context.Context, in interpreter.TranslationInput) (interpreter.Result, error) {
 			if strings.Contains(in.Text, "카운터") {
-				onDelta("11月14日の19時に2名で予約したいのですが。")
-				onDelta("席はカウンターでお願いします。")
+				if in.OnDelta != nil {
+					in.OnDelta("11月14日の19時に2名で予約したいのですが。")
+					in.OnDelta("席はカウンターでお願いします。")
+				}
 				return interpreter.Result{Text: "11月14日の19時に2名で予約したいのですが。席はカウンターでお願いします。"}, nil
 			}
-			onDelta("4名です。")
+			if in.OnDelta != nil {
+				in.OnDelta("4名です。")
+			}
 			return interpreter.Result{Text: "4名です。"}, nil
 		},
 	}
@@ -917,5 +913,23 @@ func TestBuildAndParseReservationSummary(t *testing.T) {
 	fallback, err := ParseReservationSummary(`{"status":"unknown_status","party_size":"2명"}`)
 	if err != nil || fallback.Status != "unconfirmed" {
 		t.Fatalf("unexpected status fallback: %+v err=%v", fallback, err)
+	}
+}
+
+func TestServerCreateCallMapsSentinelSessionBusyTo409(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := NewServer(ctx, ServerConfig{
+		AcquireLive: func(context.Context) (func(), string, error) {
+			return nil, "", fmt.Errorf("locked: %w", ErrSessionBusy)
+		},
+	})
+	defer srv.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/phone/calls", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for ErrSessionBusy, got %d body=%s", rec.Code, rec.Body.String())
 	}
 }

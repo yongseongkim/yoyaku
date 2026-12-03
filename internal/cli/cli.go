@@ -267,8 +267,14 @@ func serve(parent context.Context, root, addr string, catalog model.Catalog, web
 		}
 		defer handler.Close()
 		bridge := phonebridge.NewServer(ctx, phonebridge.ServerConfig{
-			Root:        root,
-			AcquireLive: handler.AcquireLiveSession,
+			Root: root,
+			AcquireLive: func(rctx context.Context) (func(), string, error) {
+				release, modelName, err := handler.AcquireLiveSession(rctx)
+				if errors.Is(err, app.ErrSessionBusy) {
+					return nil, "", fmt.Errorf("%w: %v", phonebridge.ErrSessionBusy, err)
+				}
+				return release, modelName, err
+			},
 			NewTranslator: func(sctx context.Context, modelName string) (phonebridge.Translator, error) {
 				return interpreter.New(sctx, client, modelName, interpreter.LowLatencyOptions()), nil
 			},

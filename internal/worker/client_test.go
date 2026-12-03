@@ -448,27 +448,38 @@ func TestTranslateStreamParsesSSEJSONFallbackAndRejectsTruncation(t *testing.T) 
 	})
 
 	var deltas []string
-	res, err := c.TranslateStream(t.Context(), interpreter.TranslationInput{
+	res, err := c.Translate(t.Context(), interpreter.TranslationInput{
 		Text:   "2명이 아니라 4명입니다.",
 		Source: "ko-KR",
 		Target: "ja-JP",
-	}, "gemma26b", func(d string) {
-		deltas = append(deltas, d)
-	})
+		OnDelta: func(d string) {
+			deltas = append(deltas, d)
+		},
+	}, "gemma26b")
 	if err != nil || res.Text != "2名ではなく、4名です。" || strings.Join(deltas, "|") != "2名ではなく、|4名です。" {
 		t.Fatalf("unexpected SSE result: res=%#v deltas=%v err=%v", res, deltas, err)
 	}
 
 	mode.Store("truncated")
-	if _, err := c.TranslateStream(t.Context(), interpreter.TranslationInput{Text: "2명", Source: "ko-KR", Target: "ja-JP"}, "gemma26b", nil); err == nil {
+	if _, err := c.Translate(t.Context(), interpreter.TranslationInput{
+		Text:    "2명",
+		Source:  "ko-KR",
+		Target:  "ja-JP",
+		OnDelta: func(string) {},
+	}, "gemma26b"); err == nil {
 		t.Fatal("truncated SSE translation accepted")
 	}
 
 	mode.Store("json")
 	deltas = nil
-	res, err = c.TranslateStream(t.Context(), interpreter.TranslationInput{Text: "4명입니다.", Source: "ko-KR", Target: "ja-JP"}, "gemma26b", func(d string) {
-		deltas = append(deltas, d)
-	})
+	res, err = c.Translate(t.Context(), interpreter.TranslationInput{
+		Text:   "4명입니다.",
+		Source: "ko-KR",
+		Target: "ja-JP",
+		OnDelta: func(d string) {
+			deltas = append(deltas, d)
+		},
+	}, "gemma26b")
 	if err != nil || res.Text != "4名です。" || len(deltas) != 1 || deltas[0] != "4名です。" {
 		t.Fatalf("JSON fallback failed: res=%#v deltas=%v err=%v", res, deltas, err)
 	}

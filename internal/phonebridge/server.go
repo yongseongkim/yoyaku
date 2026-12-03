@@ -20,6 +20,9 @@ import (
 	"yoyaku/internal/pcm"
 )
 
+// ErrSessionBusy는 다른 실시간 통역(/live·/phone)이나 모델 전환이 이미 점유 중이어서 통화를 시작할 수 없을 때 반환한다.
+var ErrSessionBusy = errors.New("이미 진행 중인 실시간 통역 세션이 있습니다.")
+
 type ServerConfig struct {
 	Root string
 	// AcquireLive는 웹 앱의 단일 실시간 통역 잠금을 얻고 활성 모델 ID를 반환한다.
@@ -136,6 +139,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/phone.js":
 			w.Header().Set("Cache-Control", "no-store")
 			http.ServeFile(w, r, filepath.Join(s.cfg.Root, "public", "phone.js"))
+			return
+		case "/phone-history.js":
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFile(w, r, filepath.Join(s.cfg.Root, "public", "phone-history.js"))
 			return
 		case "/phone.css":
 			w.Header().Set("Cache-Control", "no-store")
@@ -316,7 +323,7 @@ func (s *Server) handleCreateCall(w http.ResponseWriter, r *http.Request) {
 		release, modelName, err = s.cfg.AcquireLive(r.Context())
 		if err != nil {
 			status := 503
-			if strings.Contains(err.Error(), "active") || strings.Contains(err.Error(), "연속 통역") {
+			if errors.Is(err, ErrSessionBusy) {
 				status = 409
 			}
 			writeError(w, status, err.Error())
