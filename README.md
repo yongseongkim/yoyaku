@@ -41,60 +41,56 @@ Yoyaku는 일본 가게에 예약할 때 점원의 말을 한국어 자막으로
 서비스 간 연결은 이 Mac의 루프백 주소를 사용합니다.
 
 ```text
-브라우저 (JavaScript)                         Mac에서 실행되는 서비스
+Browser (public/)                  Local Go Process (./yoyaku serve)
   |
-  +-- /      예약 대본, 마이크, 직접 입력 --HTTP------+
-  +-- /live  점원/사용자 오디오 ------------WS--------+--> 웹 앱 :3002 (Go)
-  +-- /phone 한국어 마이크·자막·제어 -------HTTP/SSE--+      |
-                                                             +-- 문장 연습 / 연속 통역 제어
-                                                             +-- 전화 모듈 (phonebridge, 단일 노드)
-                                                             |     +-- STT·TTS·8 kHz PCMU 회선 (LocalPhone)
-                                                             |     +-- 텍스트 스트림 -> 번역 모듈 (Translator.Observe)
-                                                             |     +-- 로컬 LLM 모의 매장 직원 (MockShopPeer, 테스트용)
-                                                             +-- 작업 큐 --HTTP--> 음성 인식 :8092
-                                                             |                       +-- Cgo -> whisper.cpp
-                                                             +-- 작업 큐 --HTTP--> llama-server :8091
-                                                             |                      (GGUF, 모델 추론)
-                                                             +-- 모델 관리자 :8093
-                                                             |     +-- :8091 자식 프로세스 시작 / 종료 / 전환
-                                                             +-- /api/speak -> macOS say (Kyoko)
-                                                                                 |
-브라우저 스피커 <---------------------------- 일본어 WAV ------------------------+
+  |-- /      (HTTP)      --> app.Server :3002
+  |-- /live  (WebSocket) --> app.Server :3002 --call--> interpreter.Session
+  +-- /phone (HTTP+SSE)  --> phonebridge.Server (mounted on :3002)
+                               |-- LocalPhone (8 kHz PCMU)
+                               |-- MockShopPeer / ReservationTracker
+                               +-- Observe() --call--> interpreter.Session
+
+app.Server / phonebridge.Server
+  |-- worker.Client   --HTTP--> speech.Server :8092 (Cgo whisper.cpp)
+  |-- worker.Client   --HTTP--> llama-server :8091  (GGUF child process)
+  +-- SynthesizeWAV() --exec--> /usr/bin/say (macOS Kyoko)
+
+model.Manager :8093 --process--> llama-server :8091 (start / stop / switch)
 ```
+
+범례: `-->` 요청 또는 데이터 전달, `--call-->` 프로세스 내부 Go 호출, `--HTTP-->` 루프백 HTTP 요청, `--exec-->` 외부 명령 실행, `--process-->` 자식 프로세스 제어.
 
 브라우저는 각 언어의 녹음을 16 kHz 모노 PCM16 WAV로 보냅니다.
-Whisper는 말을 받아쓰고 인식한 토큰마다 녹음에서의 위치를 표시합니다.
-Go 제어기는 같은 부분을 다시 들었을 때 원문이 그대로인지 확인합니다.
+Whisper는 말을 받아쓰고 인식한 토큰마다 녹음에서의 끝 시각을 표시합니다.
+Go 제어기는 같은 구간을 다시 들었을 때 원문이 유지되는지 확인합니다.
 언어 모델(LLM)은 지금까지 들은 말만으로 뜻이 통하는지 판단하고 한국어와 일본어를 서로 번역합니다.
-모델 계산은 C++/Metal 엔진에서 실행하므로 앱을 쓰기 위해 Node.js나 Python을 설치할 필요는 없습니다.
+모델 계산은 C++/Metal 엔진에서 실행하므로 앱을 실행할 때 Node.js나 Python을 설치할 필요는 없습니다.
 
 ```text
-점원(A)의 일본어 -> 인식 원문 -> 잠정 한국어 자막 -> 원문 수정 시 자막 갱신
-                            +-> 안정된 구간 + R -> 확정 한국어 자막
-
-사용자(B)의 한국어 -> 인식 원문 -> 안정된 구간 + R -> 일본어 번역
-                                                   +-> FIFO -> 일본어 음성 재생
-사용자가 재생 중단 -> 이전 출력 무효화 -> 브라우저 재생 취소 -> 중단 확인
+점원(A): 일본어 음성 --STT--> 원문 스트림 --> interpreter.Session (판단·번역) --> 한국어 자막
+사용자(B): 한국어 음성 --STT--> 원문 스트림 --> interpreter.Session (판단·번역) --TTS--> 일본어 음성
 ```
+
+범례: `--STT-->` 음성 인식(Whisper), `-->` 텍스트·이벤트 전달, `--TTS-->` 일본어 음성 합성(Kyoko).
 
 가령 “취소하려고요”만 들었다면 번역할 수 있지만, “취소하려고요, 아, 그게 아니라…”까지 들었다면 정정 내용을 기다려야 합니다.
 모델은 그 시점까지 들은 말로 뜻이 통하면 `R`, 더 들어야 하면 `W`를 돌려줍니다.
 
-Go 제어기는 두 번 연속 같은 말로 인식되고 600 ms 이상 바뀌지 않은 앞부분을 찾습니다.
-그 끝에서 400 ms 이상의 오디오를 더 받았거나 700 ms 이상 조용하면 모델에 판단을 요청합니다.
+Go 제어기는 두 번 연속 같은 말로 인식되고 일정 시간 바뀌지 않은 앞부분을 찾습니다.
+오프라인 스트림 테스트 기본값(`Options{}`)은 안정화 600 ms·후속 오디오 400 ms·무음 700 ms를 쓰고, 실시간 통화(`/live`, `/phone`)는 `LowLatencyOptions()`(전송 간격 350 ms·안정화 350 ms·후속 오디오 300 ms·무음 500 ms, 규칙 즉시 판단과 절 단위 스트리밍 TTS 포함)를 씁니다.
 모델이 기한 안에 `R`을 돌려줘도, 세션이 열려 있고 현재 원문에서 같은 구간과 그 끝 시각을 확인할 수 있어야 확정합니다.
+사용자가 재생 중단을 누르거나 일본어 송출 중 다시 말하기 시작하면(자동 끼어들기), 이전 출력 세대를 무효화하고 브라우저나 전화 회선의 재생을 취소합니다.
 
 ### 전화 모듈 · 번역 모듈 · 로컬 LLM 모의 매장 (`/phone`)
 
 전화 통역(`/phone`)은 WebSocket이나 별도 포트 없이 한 Go 프로세스 안에서 전화 모듈과 번역 모듈을 인터페이스로 분리해 연결합니다.
 
 ```text
-내 발화:   한국어 마이크 --HTTP--> 전화 모듈(STT) --텍스트 스트림--> 번역 모듈(R/W 판단·1회 확정·번역)
-                                                                       +-> 전화 모듈(TTS·8 kHz PCMU) -> 회선(mark)
-
-매장 응답: 로컬 LLM 모의 매장(상황별 일본어 생성 -> TTS·8 kHz PCMU)
-             -> 회선 -> 전화 모듈(STT) --텍스트 스트림--> 번역 모듈(번역) --SSE--> 웹페이지 한국어 자막
+내 발화: 한국어 마이크 --HTTP--> phonebridge (STT) --Observe--> interpreter.Session --TTS/PCMU--> LocalPhone (mark)
+매장 응답: MockShopPeer --PCMU--> LocalPhone --> phonebridge (STT) --Observe--> interpreter.Session --SSE--> 브라우저 자막
 ```
+
+범례: `--HTTP-->` 마이크 WAV 업로드, `--Observe-->` 텍스트·단어 끝 시각 전달, `--TTS/PCMU-->` 일본어 음성 합성과 8 kHz PCMU 송출, `--PCMU-->` 8 kHz PCMU 주입, `--SSE-->` 실시간 자막·상태 스트림.
 
 - 전화 모듈(`internal/phonebridge`)은 소리와 텍스트 사이의 변환을 전담합니다.
   내 한국어 마이크 녹음(16 kHz WAV)과 전화 회선에서 들어온 일본어 음성(8 kHz PCMU → 16 kHz 복원)을 `Transcriber`로 받아써 번역 모듈에 넘깁니다.
@@ -103,11 +99,12 @@ Go 제어기는 두 번 연속 같은 말로 인식되고 600 ms 이상 바뀌�
   말하는 도중 `"2명으로"` → `"2명으로 예약하려고"` → `"2명으로 예약하려고 하는데요."`처럼 누적 스트림이 들어와도 뜻이 완결돼 `R`을 받은 시점에 **한 번만** 확정합니다.
   확정한 구간은 곧바로 녹음에서 덜어내므로(`audio.consume`) 전화 회선에 같은 일본어가 중복 송출되지 않습니다.
 - 로컬 LLM 모의 매장(`MockShopPeer`)은 실제 Twilio 회선이나 통화 상대가 없을 때 시험하기 위해 통역기 바깥에 둔 상대역입니다.
-  내 일본어 음성이 회선에서 재생 완료(`mark`)되면 그 텍스트를 모의 매장에 전달합니다.
+  내 일본어 음성의 마지막 절이 회선에서 재생 완료(`mark`)되면 전체 번역문을 모의 매장에 전달합니다.
   모의 매장은 미리 설정한 매장 상황에 맞춰 짧은 일본어 대사를 만들고 8 kHz PCMU로 회선에 흘려 보냅니다.
-- 통화 세션마다 `.artifacts/phone-sessions/<call_id>/`에 모듈 간 통신 로그(`module-comm.jsonl`)와 WAV 녹음이 자동으로 남습니다.
+- 예약 메모 추적기(`ReservationTracker`)는 확정된 대화 이력을 모아 두었다가 LLM 대기열이 완전히 유휴일 때만 사용자 참고용 예약 요약 카드를 비동기로 갱신하며 예약을 대신 승인하지 않습니다.
+- 통화 세션마다 `.artifacts/phone-sessions/<call_id>/`에 모듈 간 통신 로그(`module-comm.jsonl`)와 WAV 녹음이 자동으로 남으며, 비정상 종료로 남은 미완료 세션은 다음 서버 시작 시 `interrupted`로 정리합니다.
   화면 구성과 모의 매장 테스트 절차는 아래 전화 모의 환경 절에서 확인할 수 있습니다. [전화 모의 환경](#모델포트전화-모의-환경)
-- 실시간 통역 세션은 `/live`와 `/phone`을 합쳐 한 번에 하나만 열 수 있습니다.
+- **실시간 통역 세션은 `/live`와 `/phone`을 합쳐 한 번에 하나만 열 수 있습니다.**
   세션이 열려 있는 동안에는 다른 통역 시작, 문장 연습 음성 재생, UI 모델 전환을 막아 모델과 오디오 상태가 섞이지 않게 합니다.
 
 ## 예약 상황을 직접 테스트하기
@@ -159,21 +156,9 @@ Go 제어기는 두 번 연속 같은 말로 인식되고 600 ms 이상 바뀌�
 
 예를 들어 점원이 가게 이름을 한 음절씩 말하면 첫 음절부터 번역하기는 어렵습니다.
 테스트에서는 원문이 조금씩 늘어날 때 제어기가 언제 모델에 판단을 요청하는지, 답을 받으면 원문을 어디까지 확정하는지를 따로 확인합니다.
-구간을 고르는 코드는 `internal/interpreter/segment.go`, 결과를 확인하고 확정하는 코드는 `internal/interpreter/session.go`, 판단에 쓰는 프롬프트는 `internal/worker/prompts.json`에 있습니다.
+구간을 고르는 코드는 `internal/interpreter/segment.go`, 규칙 즉시 판단은 `internal/interpreter/fast_judge.go`, 결과를 확인하고 확정하는 코드는 `internal/interpreter/session.go`, 판단에 쓰는 프롬프트는 `internal/worker/prompts.json`에 있습니다.
 
-```text
-  지금까지 인식한 원문과 오디오
-       |
-       v
-  같은 원문이 유지되고 끝 시각을 아는가? -- 아니요 --> 다음 인식까지 대기
-       |
-       v
-  이 앞부분만 번역해도 뜻이 통하는가? ---- W -------> 뒷말 대기
-       |
-       R
-       v
-  Go가 현재 원문과 끝 시각을 다시 확인 -> 구간 확정 -> 남은 녹음으로 계속
-```
+Go 제어기는 인식 원문과 끝 시각이 유지된 앞부분을 골라 규칙 또는 언어 모델에 `R`/`W`를 묻고, `R`을 받은 시점에 현재 원문과 정렬을 다시 확인한 뒤 그 구간만 확정하고 남은 오디오를 다음 판단으로 넘깁니다.
 
 - 시간 순서대로 재생하는 사례 12개에는 한 음절씩 들어오는 인사, 짧은 맞장구, 만석 안내, 말을 멈춘 조건절, 인원 정정과 부정, 긴 무음, 뒤가 덜 들어온 문장이 있습니다.
   같은 녹음을 다시 인식해 원문이 바뀌거나 구간 끝을 판단할 근거가 부족한 경우도 다룹니다. [시간 순서별 사례](testdata/decision/streams.json)
@@ -205,32 +190,36 @@ make test-decision                    # 모델 없이 타이밍·상태 전이 �
 ```text
   cmd/yoyaku/             Go 실행 진입점
   internal/
-    app/                  HTTP·WebSocket·마이크 연습 API·macOS TTS
+    app/                  HTTP·WebSocket·마이크 연습 API·단일 세션 상태·macOS TTS
     decision/             R/W 입력 계약·라벨 검증·스트림 케이스 로더
     interpreter/
+      boundary_test.go        전송 계층·모의 매장·예약 요약 의존 금지 경계 검사
       decision_test.go        안정화·조건절·정정·타임스탬프 회귀
       decision_stream_test.go 공통 12개 스트림의 타이밍 재생
+      fast_judge_test.go      추임새·짧은 고정 응대 규칙 즉시 판단
       captions_test.go        잠정 자막·원문 수정·늦은 결과 폐기
       playback_test.go        재생 순서, 중단한 음성의 폐기, 브라우저의 중단 확인
+      stream_tts_test.go      절 단위 스트리밍 TTS와 자동 끼어들기 중단
+      guard_test.go           숫자 불일치·음성 인식 오인식 경고
       scenarios_test.go       15개 A/B 대화의 원문 전달
       session_test.go         입력 제한, 세션 종료, 응답 시간 초과, 요청이 밀릴 때의 처리
     scenario/             예약 케이스 공통 로더·검증
-    worker/               실제 모델 HTTP·관측 원문만 담은 요청·큐
-    model/                설치·SHA 검증·모델 프로세스 소유권
+    worker/               실제 모델 HTTP(일반·SSE)·우선순위 큐·유휴 완료·모의 매장 응답
+    model/                설치·SHA 검증·런타임 롤백·모델 프로세스 소유권
     speech/               WAV·언어·무음·동시 요청 검증
     nativewhisper/        Cgo ABI와 whisper.cpp 연결
     pcm/                  16 kHz WAV 디코딩·8 kHz PCMU 코덱·전화 음질 열화(대역통과·배경 소음)
-    phonebridge/          단일 노드 전화 모듈(STT·TTS·8 kHz PCMU·LocalPhone)·모의 매장·모듈 파일 로그/WAV 녹음·/phone HTTP/SSE
-    cli/                  serve / scenarios / decision / replay-audio / benchmark 등
+    phonebridge/          단일 노드 전화 모듈(STT·TTS·8 kHz PCMU·LocalPhone)·모의 매장·예약 메모·파일 로그/WAV 녹음·/phone HTTP/SSE
+    cli/                  serve / scenarios / decision / replay-audio / measure-latency / benchmark 등
     research/             벤치마크 문서 링크와 로컬 실험 원본 점검
   testdata/
     reservations/         수동 연습·대화 테스트 공통 케이스
     decision/             기본 판단 문구 48개·머뭇거림 관측 34개·시간 순서 케이스 12개
     translation/          기본 번역 24개·조건과 화자 역할을 담은 예약 의도 20개
-    audio/                check-live용 합성 음성 두 개
+    audio/                check-live·measure-latency용 합성 음성 두 개
   benchmark/              로컬 LLM 실험 개요, 모델 비교, 판단·번역 사례
-  public/                 브라우저 UI(/, /live, /phone)·오디오 캡처·재생
-  .artifacts/             새 디버그 결과·임시 출력, Git 제외
+  public/                 브라우저 UI(/, /live, /phone, phone-history.js)·오디오 캡처·재생·Node 단위 테스트(audio_test.mjs)
+  .artifacts/             새 디버그 결과·실측 리포트·임시 출력, Git 제외
 ```
 
 예약 대화를 추가하는 방법은 개발 지침에서, 자막이나 재생 순서를 정하는 규칙은 통역 사양에서 확인할 수 있습니다. [개발 지침](AGENTS.md) · [통역 사양](SPEC.md)
@@ -238,7 +227,9 @@ make test-decision                    # 모델 없이 타이밍·상태 전이 �
 ## 검증과 로컬 LLM 벤치마크
 
 ```sh
+make check               # go vet, Go race 테스트, JS 문법·단위 테스트, 벤치마크 링크 검증 일괄 실행
 make test                # 전체 Go 테스트, race detector, 모델 설치 불필요
+make check-js            # 브라우저 JS 문법 검사와 ContinuousAudioBuffer·SpeechQueue 단위 테스트
 make test-decision       # 번역 시점 판단에 집중
 make test-scenarios      # 예약 케이스 스키마와 A/B 대화 전달
 make vet
@@ -247,6 +238,7 @@ make vet
 ./yoyaku check-audio path.wav ko
 ./yoyaku check-live      # 합성 음성으로 실제 ASR·LLM·WS·TTS 연결 확인
 ./yoyaku replay-audio --phone --snr 12 path.wav ja  # 전화 음질(8 kHz PCMU·배경 소음)로 연속 스트리밍 재생
+./yoyaku measure-latency --trials 5                 # 실행 중인 로컬 모델로 저지연·스트리밍 TTS·예약 요약 반복 실측
 ```
 
 `check-live`를 실행하려면 앱을 켜 두고 사용 중인 연속 통역(`/live`)이나 전화 통역(`/phone`) 세션을 종료하세요.
