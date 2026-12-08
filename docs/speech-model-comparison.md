@@ -25,15 +25,15 @@ Qwen3-ForcedAligner가 지원하는 언어에는 한국어와 일본어가 모�
 아래 시간은 원리를 설명하기 위한 예시입니다.
 
 ```text
-오디오 시간   0.0s                 1.4s                    3.0s
-             |--------------------|------------------------|
-원문         [두 명입니다.]        [저녁 일곱 시예요.]
-                       ^ 정렬 결과: 첫 문장 끝이 약 1.4초
-
-ASR:         "두 명입니다. 저녁 일곱 시예요."
-Gemma:       "두 명입니다."의 의미 완결 확인
-남은 녹음:   [확정한 부분은 덜어냄] [다음 번역을 위해 남김]
+Time   0.0s                 1.4s                     3.0s
+Audio  |--------------------|------------------------|
+Span   [ sentence 1        ][ sentence 2            ]
+                            ^ token end: 1.4s
+Keep   (consumed)           [ remaining audio       ]
 ```
+
+- `sentence 1`: “두 명입니다.” — Gemma가 의미 완결(`R`)을 확인하면 0.0~1.4초 구간을 녹음에서 덜어냅니다.
+- `sentence 2`: “저녁 일곱 시예요.” — 1.4~3.0초 구간을 다음 판단을 위해 남깁니다.
 
 첫 문장인 “두 명입니다”를 번역한 뒤에는 녹음의 처음 1.4초만 덜어내야 “저녁 일곱 시예요”까지 이어서 번역할 수 있습니다.
 녹음 전체를 비우면 뒷말을 잃고, 처음부터 다시 보내면 같은 말을 두 번 번역할 수 있습니다.
@@ -50,24 +50,26 @@ Gemma:       "두 명입니다."의 의미 완결 확인
 별도의 정렬 모델을 실행할 필요가 없습니다.
 
 ```text
-현재 구현
+Current pipeline:
+  Audio --> whisper.cpp (small) --> transcript + token timestamps
+                                      |            |
+                                      |            +--> audio.consume boundary
+                                      +---------------> stabilization + Gemma R/W
 
-오디오 -> Whisper small -> 원문 + 토큰 시간
-                              |         |
-                              |         +--> 녹음을 덜어낼 위치
-                              +------------> 안정화 + Gemma R/W
-
-Qwen 후보를 시험할 때 검토할 구성
-
-오디오 -> Qwen3-ASR -> 원문 -> 안정화 + Gemma R/W
-  |                      |
-  +----> ForcedAligner <--+
-                  |
-                  +--> 단어 시간 -> 녹음을 덜어낼 위치
+Qwen3-ASR candidate:
+  Audio --> Qwen3-ASR --------> transcript --> stabilization + Gemma R/W
+    |                             |
+    +-----> ForcedAligner <-------+
+                 |
+                 +--> word timestamps --> audio.consume boundary
 ```
 
+범례: `-->` 오디오 또는 텍스트·시간 정보 전달.
+현재 구현은 `whisper.cpp`가 원문(`transcript`)과 토큰 끝 시각(`token timestamps`)을 함께 돌려주므로, 별도 정렬 모델 없이 `audio.consume` 절단 위치와 안정화·판단을 이어 갑니다.
+Qwen 후보를 시험할 때는 `Qwen3-ASR` 출력과 원본 오디오를 `ForcedAligner`에 다시 넣어 단어 시각을 구해야 합니다.
+
 Go 제어기는 번역할 구간의 마지막 글자를 Whisper 토큰의 끝 시각과 맞출 수 있을 때만 그 구간을 확정합니다.
-원문 전체를 확정했고 700 ms 이상 조용했다면 마지막 토큰 뒤의 무음까지 덜어냅니다. [음성 인식](../internal/speech/server.go) · [통역 세션](../internal/interpreter/session.go) · [구간 선택](../internal/interpreter/segment.go)
+원문 전체를 확정했고 무음 기준(오프라인 기본 700 ms, 실시간 통화 500 ms) 이상 조용했다면 마지막 토큰 뒤의 무음까지 덜어냅니다. [음성 인식](../internal/speech/server.go) · [통역 세션](../internal/interpreter/session.go) · [구간 선택](../internal/interpreter/segment.go)
 
 조사 당시 Qwen의 MLX 구현은 실시간 인식 결과에 단어별 시간을 붙이지 않았습니다.
 문서에서는 단어 위치가 필요하면 강제 정렬 모델을 함께 쓰도록 안내합니다.
